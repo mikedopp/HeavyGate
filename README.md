@@ -236,6 +236,20 @@ gated, quick questions like `--version` or `tar -tf`, and `.sh` scripts on Windo
 hook never approves anything, the agent's own permission checks still decide, and if it fails the command runs as written.
 `HEAVYGATE=off` turns it off.
 
+Some agents take a rewritten command only together with an "allow" that may also approve it. For those, use
+`heavy hook --refuse`: the hook refuses the heavy command and names the lane command to run instead, the agent sends that
+as a new call, and its own sandbox and approvals decide it. The job then waits its turn rather than giving up after
+`foreground_wait_s`. Add `--bash-runs powershell` for an agent whose shell tool is called `Bash` but runs PowerShell.
+In such an agent's `hooks.json`:
+
+```json
+{ "hooks": { "PreToolUse": [ { "matcher": "^Bash$", "hooks": [
+  { "type": "command", "command": "python <path>/heavygate.py hook --refuse --bash-runs powershell", "timeout": 10 } ] } ] } }
+```
+
+A job started from a sandbox account that can read the state folder but not write it can't take a lane. It runs at once
+instead of failing, still under the RAM cap, and says so.
+
 **Settings** go in `settings.json` in the state folder, and every one is optional:
 
 ```json
@@ -428,8 +442,46 @@ modules into `~\HeavyGate` there (`heavy pool install laptop` does it again afte
 - The RAM cap is the worker's own lane: a Job Object at its RAM ceiling, as on this PC.
 - The build cache has no link to a Windows worker yet; its Gradle builds run without the shared cache.
 - A worker with a graphics card takes gpu lane jobs too, only when asked: `heavy gpu --pool=laptop -- ...`
-  (or `--pool` alone for the first worker that has one). Without `--pool` the gpu lane stays on this PC.
+  (or `--pool` alone for the first worker that has one). Without `--pool` a gpu job goes out only when it would have to wait here (see below).
 - The worker's tests that open windows or a tray icon are skipped over ssh: the session has no desktop.
+
+### Who started a build
+
+Each job records the coding agent behind it (`heavyagent.py`): Claude Code, Codex, Copilot CLI or Gemini CLI, its
+model, effort and speed. The strip shows it under the job, and `heavy status` and `heavy log` print it:
+
+```
+    running          app build               5s  12 threads  pid 21268  C:\src\app
+                     by Claude Code · claude-opus-5-5 · medium · standard
+```
+
+`heavy log --by-agent` (and **Builds by agent** in the tray menu) totals them per agent and model for the last
+7 days: builds, time, waits, failures, peak RAM and where they ran.
+
+It comes from the job's own environment and process tree and the agent's local session or settings files; nothing
+is sent anywhere. A job started by hand shows no agent.
+
+### When a worker or the cache link is down
+
+`heavy pool test [NAME]` (or **test** on the row in the all-lanes view, or **Test a connection** in the tray menu)
+checks a worker step by step and stops at the first thing that fails, with what to do about it:
+
+```
+laptop  (you@laptop-x)
+  OK    Name lookup        laptop-x is 192.0.2.50, fe80::1
+  OK    Ping               192.0.2.50: 4 ms
+  WARN  SSH port           192.0.2.50 answers: SSH-2.0-OpenSSH_for_Windows_9.5; fe80::1 does not
+                          -> ssh may try fe80::1 first and wait out its timeout on every login. Allow SSH from it too ...
+  OK    Key file           C:\keys\worker_key
+  FAIL  SSH login          it refused the key
+                          -> Add the pool key's .pub line to the account there: ~/.ssh/authorized_keys ...
+  skip  HeavyGate there    needs "SSH login" to pass first
+  skip  Ready for jobs     needs "SSH login" to pass first
+```
+
+`heavy cache test` does the same for the build cache: set up and used here, its machine, this PC's link on
+127.0.0.1 (the tray keeps it), the cache answering. Both only look; nothing is changed. The window version
+(`heavydiag.pyw`) shows the steps as they finish and copies the report.
 
 ### 3D checks on a worker's graphics card
 
@@ -486,6 +538,18 @@ Piece sizes follow how fast each machine did the last passing run of the same `-
 this PC and two small Linux servers, 73 s with a Windows laptop as the fourth machine (its pieces sized by the
 speeds saved on the run before). The speeds are per machine, not per item, so a piece that happens to hold the
 slowest items still finishes last.
+
+### A waiting job moves
+
+With `pool_auto` on, a job that would wait here goes to a worker that can start it now (`pool_move`, on by default).
+"Would wait": its lane is taken, this PC is short of RAM for it, or the graphics card has under `pool_move_vram_mb`
+(2000) free. It works for the gpu lane (Windows workers with a graphics card) and for any command, not only builds:
+Python, Node, Blender, pwsh or a script in the project's git checkout. A build tool brings back its `pool_outputs`;
+anything else brings back every file it made or changed in the project, but never over one edited here meanwhile.
+
+If it fails on the worker it runs here after all, and is not sent there again for `pool_move_forget_days` once it
+passes here. What a job writes outside its project stays on the worker, so use `--no-pool` for such a script.
+Settings: `pool_move_after_s` (10), `pool_move_every_s` (30), `pool_move_max_min` (30), `pool_move_skip`.
 
 ## Build cache (shared by this PC and the pool)
 
@@ -605,6 +669,10 @@ or busy, its free RAM and lane, when it was last asked) and GitHub Actions (runn
 stays up even when everything is idle, and asks the pool workers again every minute in the background. Switch with the
 **all lanes** / **in use only** link on the strip, or "Show all lanes" in the strip settings; **×** in the all-lanes view
 goes back to in use only.
+
+A worker that didn't answer says why in plain words (on but its SSH server is off; not on the network; the key was
+refused) and has a **connect** link that asks it again now; the row says "connecting…" until it has the answer. The tray
+menu has the same thing as "Connect to NAME" for each such worker, and `heavy pool` prints the same reason.
 
 ![The all-lanes view: free lanes, a job out on a worker, an idle worker, GitHub](docs/strip-all.png)
 

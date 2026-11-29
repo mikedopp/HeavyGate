@@ -68,9 +68,11 @@ if _HERE not in sys.path:   # heavycloud.py sits beside this file; also when loa
     sys.path.append(_HERE)
 import heavycloud  # noqa: E402
 import heavypool  # noqa: E402
+import heavymove  # noqa: E402
 import heavycache  # noqa: E402
+import heavyagent  # noqa: E402
 
-VERSION = '1.34.0'
+VERSION = '1.40.2'
 LANES = ('gpu', 'cpu')
 DEFAULT_HOME = os.path.join((os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')) if os.name == 'nt' else
                             (os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')), 'HeavyGate')
@@ -834,6 +836,30 @@ def peek_queue(lane):
     return out
 
 
+def ancestor_names(pid=None, table=None):
+    """Process names above pid (this process by default), closest first: who started this command."""
+    try:
+        table = _proc_table() if table is None else table
+    except Exception:
+        return []
+    out, cur, seen = [], pid or os.getpid(), set()
+    while cur in table and cur not in seen and len(out) < 64:
+        seen.add(cur)
+        parent, _, start = table[cur]
+        if parent in table:
+            p_start = table[parent][2]
+            if p_start and start and p_start > start + 1:
+                break   # that pid now belongs to a newer process: the real parent is gone
+            out.append(table[parent][1])
+        cur = parent
+    return out
+
+
+def job_agent(cwd=None):
+    """Which coding agent, model, effort and speed started this job (heavyagent.who), or None."""
+    return heavyagent.who(ancestors=ancestor_names(), cwd=cwd or os.getcwd())
+
+
 def job_view(r, queued=False):
     """A lane holder's or waiter's record as status shows it: state is running, waiting for RAM or queued."""
     now = time.time()
@@ -846,7 +872,7 @@ def job_view(r, queued=False):
     j = {'name': r.get('name', '(starting)'), 'state': state, 'for_s': round(now - since) if since else None,
          'since_queued_s': round(now - r['queued_ts']) if r.get('queued_ts') else None, 'pid': r.get('pid'),
          'cwd': r.get('cwd', ''), 'command': r.get('command', ''), 'expect_mb': r.get('expect_mb'),
-         'threads': r.get('threads'), 'why': r.get('why') or ''}
+         'threads': r.get('threads'), 'why': r.get('why') or '', 'by': r.get('by')}
     if state == 'waiting for RAM' and r.get('ram'):
         j.update(need_mb=r['ram']['need_mb'], free_mb=r['ram']['free_mb'])
     if state == 'running' and r.get('idle_since_ts'):
@@ -1088,6 +1114,13 @@ class Busy(Exception):
     def __init__(self, lane, h):
         super().__init__(f'{lane} lane busy: {describe(h)}')
         self.lane, self.holder = lane, h
+
+
+class Moved(Exception):
+    """A waiting job found a pool worker that can start it now: it leaves the line to go there."""
+    def __init__(self, found, reason):
+        super().__init__(reason)
+        self.found, self.reason = found, reason
 
 
 class Slot:
@@ -1455,7 +1488,7 @@ def _recent_reserved(lane):
     return total
 
 
-def _admit(lane, name, expect, s, say, report=None):
+def _admit(lane, name, expect, s, say, report=None, tick=None):
     """Wait for RAM. Returns (free MB when started, warning or None). report(free, need) is called while short, so
     status can say what the job is waiting for."""
     keep = ram_load(s['ram_ceiling_pct'])[2]   # MB the ceiling keeps free
@@ -1471,6 +1504,8 @@ def _admit(lane, name, expect, s, say, report=None):
             return avail, None
         if report:
             report(avail, need)
+        if tick and tried_free:
+            tick(f'this PC was short of RAM ({avail / 1024:.1f} GB free, it wants {need / 1024:.1f} GB)')
         if not tried_free:
             tried_free = True
             freed = free_daemons(say) if use_daemons else []
@@ -1519,10 +1554,11 @@ def check_threads(lane, threads):
 
 @contextmanager
 def hold(lane, name, expect_mb=None, say=None, wait=True, command='', cwd=None, threads=None, max_wait_s=None,
-         why=''):
+         why='', move=None):
     """Hold a lane for the length of the with-block (queue, then wait for RAM). Re-entrant: inside a held lane, in
     this process or a child of it, every hold() passes straight through. threads overrides cpu_threads for this job;
-    more than the machine has means all of them."""
+    more than the machine has means all of them. move(): asked while the job waits; a worker it returns raises
+    Moved."""
     if lane not in LANES:
         raise ValueError(f'lane must be one of {", ".join(LANES)}, not {lane!r}')
     check_threads(lane, threads)
@@ -1543,13 +1579,27 @@ def hold(lane, name, expect_mb=None, say=None, wait=True, command='', cwd=None, 
     os.makedirs(queue_dir(lane), exist_ok=True)
     rec = {'name': name, 'lane': lane, 'pid': os.getpid(), 'cwd': cwd or os.getcwd(), 'command': (command or '')[:400],
            'queued': now_iso(), 'queued_ts': time.time(), 'expect_mb': expect,
-           'threads': min(share, cores) if lane == 'cpu' else None, 'why': (why or '')[:300]}
+           'threads': min(share, cores) if lane == 'cpu' else None, 'why': (why or '')[:300],
+           'by': job_agent(cwd)}
     ticket = os.path.join(queue_dir(lane), f'{time.time_ns():020d}-{os.getpid()}.ticket')
     tfd = _open_excl(ticket, create_new=True)
     if tfd is None:
         raise OSError(f'could not make a queue ticket {ticket}')
     _write(tfd, rec)
     lfd, t0, last = None, time.time(), 0
+    asked_at = [0.0]
+
+    def tick(reason, now=False):
+        if not move:
+            return
+        t = time.time()
+        if not now and (t - t0 < float(s['pool_move_after_s']) or t - asked_at[0] < float(s['pool_move_every_s'])):
+            return
+        asked_at[0] = t
+        found = move()
+        if found:
+            raise Moved(found, reason)
+
     try:
         while True:
             q = queue(lane)
@@ -1564,7 +1614,9 @@ def hold(lane, name, expect_mb=None, say=None, wait=True, command='', cwd=None, 
                 if lfd is not None:
                     break
             if not wait or (max_wait_s is not None and time.time() - t0 >= max_wait_s):
+                tick(f'the {lane} lane here was busy', now=True)
                 raise Busy(lane, holder(lane))
+            tick(f'the {lane} lane here was busy')
             if time.time() - last >= 60:
                 say(f'[heavy] {lane} lane busy: {describe(holder(lane))}; {name} is #{pos + 1} in line'
                     + (f' (waited {fmt_secs(time.time() - t0)})' if time.time() - t0 > 5 else ''))
@@ -1601,10 +1653,10 @@ def hold(lane, name, expect_mb=None, say=None, wait=True, command='', cwd=None, 
             say(f'[heavy] {name}: NOT STARTED. {disk_text(short, floor)} (disk_floor_gb). Free space there first: '
                 f'old dist folders and build caches are the usual bulk.')
             _log({'name': name, 'lane': lane, 'cwd': rec['cwd'], 'command': rec['command'], 'queued': rec['queued'],
-                  'started': now_iso(), 'lane_wait_s': round(rec['lane_ts'] - t0, 1), 'ram_wait_s': 0, 'ran_s': 0,
+                  'started': now_iso(), 'lane_wait_s': round(rec['lane_ts'] - t0, 1), 'ram_wait_s': 0, 'ran_s': 0, 'by': rec.get('by'),
                   'exit': DISK_EXIT, 'warning': 'not started: ' + disk_text(short, floor), 'disk_free_start_gb': disk_start})
             raise DiskLow(name, short, floor)
-        free_start, slot.warning = _admit(lane, name, expect, s, say, report)
+        free_start, slot.warning = _admit(lane, name, expect, s, say, report, tick)
         rec.pop('ram', None)
         rec.update(started=now_iso(), started_ts=time.time())
         _write(lfd, rec)
@@ -1652,7 +1704,7 @@ def hold(lane, name, expect_mb=None, say=None, wait=True, command='', cwd=None, 
                   'started': rec.get('started'), 'waited_s': round(started - t0, 1),
                   'lane_wait_s': round(rec['lane_ts'] - t0, 1), 'ram_wait_s': round(started - rec['lane_ts'], 1),
                   'ran_s': round(time.time() - started, 1), 'exit': slot.exit, 'free_start_mb': free_start,
-                  'threads': rec['threads'], 'warning': slot.warning, 'ram_cap_mb': slot.cap_mb,
+                  'threads': rec['threads'], 'by': rec.get('by'), 'warning': slot.warning, 'ram_cap_mb': slot.cap_mb,
                   'job_peak_mb': slot.peak_mb, 'ram_peak_pct': round(guard.peak_pct, 1) if guard else None,
                   **sampler.summary()})
         try:
@@ -1952,6 +2004,8 @@ def cmd_run(lane, a):
         signal.signal(signal.SIGTERM, _interrupt)
         signal.signal(signal.SIGHUP, _interrupt)
     name = a.name or line[:60]
+    if not os.environ.get('HEAVYGATE_HELD') and not state_writable():
+        return run_unlaned(line, name)
     threads = a.threads
     a.here_why = []   # why the pool or GitHub didn't take it, for status and the tray
     if lane == 'auto':
@@ -1975,10 +2029,107 @@ def cmd_run(lane, a):
     except ValueError as e:
         print(f'heavy: {e}', file=sys.stderr)
         return 2
+    spc = move_spec(lane, a, command)
+    failed_on = None
+    if spc and lane == 'gpu':
+        code, failed_on = move_for_vram(lane, a, spc, name)
+        if code is not None:
+            return code
+        if failed_on:
+            spc, kept = None, spc
+    missed = 0
+    while True:
+        try:
+            code = run_here(lane, a, line, name, threads, spc)
+        except Moved as m:
+            code, wname = run_moved(lane, a, spc, m.found, m.reason, name)
+            if code is not None:
+                return code
+            if wname:   # it ran there and failed: run it here after all, and wait like any other job
+                failed_on, kept, spc = wname, spc, None
+            else:   # it never started there (another job got in first, the copy failed): keep looking while waiting
+                missed += 1
+                if missed >= 3:
+                    spc = None
+            continue
+        if failed_on and code == 0:
+            heavymove.remember_failed(home(), settings(), kept, failed_on)
+        return code
+
+
+def move_spec(lane, a, command):
+    """What moving this job would take, or None when it stays: pool auto or pool_move off, --no-pool, --pool (already
+    decided), inside another job, no workers, or a job that has to run here (heavymove.spec says why)."""
+    s = settings()
+    if not (s.get('pool_move') and s.get('pool_auto')) or os.environ.get('HEAVYGATE_HELD') \
+            or getattr(a, 'no_pool', False) or getattr(a, 'pool', None) is not None \
+            or os.environ.get('HEAVYGATE_POOL', '').lower() == 'off' or os.environ.get('HEAVYGATE', '').lower() == 'off' \
+            or not heavypool.load(home())['workers']:
+        return None
+    try:
+        return heavymove.spec(command, os.getcwd(), lane, s)
+    except heavymove.Stay as e:
+        a.here_why.append(f'cannot move: {e}')
+    except Exception as e:   # moving is a bonus: never the reason a job doesn't run
+        a.here_why.append(f'cannot move: {type(e).__name__}: {e}')
+    return None
+
+
+def find_worker(lane, a, spc):
+    s = settings()
+    try:
+        found, why = heavymove.find(home(), s, spc, lane, heavymove.expected_mb(s, spc, lane, a.expect))
+    except Exception as e:
+        found, why = None, {'pool': f'{type(e).__name__}: {e}'}
+    if not found:
+        text = '; '.join(f'{n}: {r}' for n, r in why.items())
+        if text != getattr(a, 'move_why', None):   # said once, not every pool_move_every_s
+            a.move_why = text
+            print(f'[heavy] {a.name or "job"}: waiting here, no worker can start it ({text})', file=sys.stderr, flush=True)
+    return found
+
+
+def move_for_vram(lane, a, spc, name):
+    """A gpu job whose graphics card is already full here (a model, a game, a browser) goes out before it queues.
+    (exit code or None, the worker it failed on or None)."""
+    s = settings()
+    gpu = gpu_now()
+    if not gpu or gpu['total_mb'] - gpu['mem_mb'] >= float(s['pool_move_vram_mb']):
+        return None, None
+    found = find_worker(lane, a, spc)
+    if not found:
+        return None, None
+    return run_moved(lane, a, spc, found,
+                     f"the graphics card here had {(gpu['total_mb'] - gpu['mem_mb']) / 1024:.1f} GB free", name)
+
+
+def run_moved(lane, a, spc, found, reason, name):
+    """(exit code, None) when the moved job is done; (None, worker) when it has to run here after all."""
+    say = cloud_say(name)
+    wname = found[0]
+    say(f'{reason}: moving it to {wname}, which can start it now')
+    cwd = os.getcwd()
+    rec, why = heavymove.run(home(), settings(), spc, found, cwd, name, say, reason, lane, by=job_agent(cwd),
+                             extra=getattr(a, 'send', None), back=getattr(a, 'back', None),
+                             desktop=getattr(a, 'desktop', False))
+    if why:
+        if rec:
+            rec['warning'] = f'{why}; run here instead'
+            _log(rec)
+        say(f'{why}; running it here instead')
+        a.here_why.append(why)
+        return None, wname if rec else None
+    _log(rec)
+    return rec['exit'], None
+
+
+def run_here(lane, a, line, name, threads, spc):
+    """The job on this PC's lane. Moved when it was waiting and a worker can start it."""
     try:
         why = '; '.join([a.lane_why] + a.here_why)
+        move = (lambda: find_worker(lane, a, spc)) if spc else None
         with hold(lane, name, a.expect, wait=not a.no_wait, command=line, threads=threads,
-                  max_wait_s=getattr(a, 'wait_max', None), why=why) as slot:
+                  max_wait_s=getattr(a, 'wait_max', None), why=why, move=move) as slot:
             job = None
             if WIN and not slot.nested:
                 s = settings()
@@ -2027,16 +2178,57 @@ def cmd_run(lane, a):
         return 130
 
 
+def state_writable():
+    """Whether this account can write the state folder. An agent that runs commands as a sandbox account may let it
+    read the folder but not write it, so it can't take a lane."""
+    probe = os.path.join(home(), f'.write-check-{os.getpid()}')
+    try:
+        os.makedirs(home(), exist_ok=True)
+        with open(probe, 'w') as f:
+            f.write('x')
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+def run_unlaned(line, name):
+    """Runs a job that can't take a lane, rather than failing it: still under the RAM cap on Windows, and the RAM
+    guard still watches it. Nothing is queued or logged."""
+    import getpass
+    user = getpass.getuser()   # USERNAME, which a sandbox account inherits from the agent; Windows knows the real one
+    if WIN:
+        buf, size = ctypes.create_unicode_buffer(257), ctypes.c_ulong(257)
+        if ctypes.windll.advapi32.GetUserNameW(buf, ctypes.byref(size)):
+            user = buf.value
+    s = settings()
+    print(f'[heavy] {name}: this account ({user}) can\'t write the lane folder {home()} (an agent\'s '
+          f'sandbox?), so it runs now without a lane', file=sys.stderr, flush=True)
+    by = heavyagent.label(job_agent(), long=True)
+    if by:
+        print(f'[heavy] {name}: started by {by}', file=sys.stderr, flush=True)
+    job = job_with_cap(max(ram_load(s['ram_ceiling_pct'])[1], 512)) if WIN else None
+    p = start_in_job(line, job)[0] if job else subprocess.Popen(line, shell=True)
+    try:
+        return p.wait()
+    except KeyboardInterrupt:
+        kill_tree(p)
+        return 130
+    finally:
+        if job:
+            k32.CloseHandle(job)
+
+
 def pool_first(lane, a, command, name):
     """A cpu job may run on a worker of the pool instead (heavypool.py). Returns its exit code when it ran there, None
-    to run it here: never for the GPU lane, a job inside another, --no-pool or HEAVYGATE_POOL=off; auto mode only for
+    to run it here (heavymove.py may still move a waiting one): not for the GPU lane without --pool, a job inside another, --no-pool or HEAVYGATE_POOL=off; auto mode only for
     pool_kinds and only on a worker that can start it now; anything that goes wrong before the job started on the
     worker falls back to running here."""
     here = getattr(a, 'here_why', None)
     if here is None:
         here = a.here_why = []
     if lane == 'gpu' and getattr(a, 'pool', None) is None:
-        return None   # the gpu lane goes out only when asked (--pool), to a Windows worker with a graphics card
+        return None   # without --pool a gpu job goes out only if it would wait here (heavymove.py)
     if getattr(a, 'no_pool', False) or os.environ.get('HEAVYGATE_POOL', '').lower() == 'off':
         if heavypool.load(home())['workers']:
             here.append('kept off the pool (--no-pool)')
@@ -2111,7 +2303,7 @@ def pool_first(lane, a, command, name):
                 else f'--pool={wname}' if asked else f'--pool: {wname} had the most room ({room:.1f} GB free)')
         rec = heavypool.trip(home(), s, wname, w, inf, cwd, tokens, kind, name, say, why=went, lane=lane,
                              extra=getattr(a, 'send', None), back=getattr(a, 'back', None),
-                             desktop=getattr(a, 'desktop', False))
+                             desktop=getattr(a, 'desktop', False), by=job_agent(cwd))
     except heavypool.PoolError as e:
         say(f'pool: {e}; running it here')
         here.append(f'kept here: {e}')
@@ -2191,6 +2383,11 @@ def cmd_cache(a):
     if act == '_host-remove':
         print(json.dumps(heavycache.host_remove()))
         return 0
+    if act == 'test':   # step by step, when the tray says the link is down
+        import heavydiag
+        steps = heavydiag.test_cache(s, sys.modules[__name__])
+        print(heavydiag.report('Build cache', steps))
+        return 0 if heavydiag.verdict(steps)[0] != 'fail' else 1
     if act == 'tunnel':   # this PC's link, in the foreground (the tray runs the same thing)
         argv = cache_relay_argv(s)
         if not argv:
@@ -2346,6 +2543,19 @@ def cmd_pool(a):
                 return 1
         print(f'Added {a.name} ({a.host}). Asking it now:')
         a.action, a.only = 'list', [a.name]
+    elif a.action == 'test':   # step by step, when a worker is down or won't connect
+        import heavydiag
+        ws = heavypool.load(home())['workers']
+        names = [a.name] if a.name else list(ws)
+        if a.name and a.name not in ws:
+            print(f'heavy pool test: no worker named {a.name}', file=sys.stderr)
+            return 2
+        worst = 0
+        for n in names:
+            steps = heavydiag.test_worker(n, ws[n], s, VERSION)
+            print(heavydiag.report(f'{n}  ({ws[n]["host"]})', steps))
+            worst = max(worst, 1 if heavydiag.verdict(steps)[0] == 'fail' else 0)
+        return worst
     elif a.action == 'install':
         w = heavypool.load(home())['workers'].get(a.name)
         if not w:
@@ -2414,6 +2624,8 @@ def cmd_pool(a):
             if inf.get('version') != VERSION:
                 print(f'    (this PC has HeavyGate {VERSION}; keep them the same)')
         else:
+            if inf.get('hint'):
+                print(f"    {inf['hint']}")
             bad += 1
     auto = (f"on, {', '.join(s.get('pool_kinds') or [])} jobs go to a ready worker" if s.get('pool_auto')
             else 'off (heavy pool auto on)')
@@ -2454,7 +2666,7 @@ def cmd_pool_worker(a, command):
             return 0
         if a.action == 'run':
             return heavypool.worker_run(sys.modules[__name__], a.key, a.sub, a.name or a.key, a.cap_mb, command,
-                                        lane=a.lane, desktop=a.desktop, from_host=a.from_host)
+                                        lane=a.lane, desktop=a.desktop, from_host=a.from_host, fresh=a.fresh)
         if a.action == 'desktop':
             return heavypool.desktop_runner(a.key)
         if a.action == 'stop':
@@ -2647,17 +2859,30 @@ def hook_rewrite(line, shell='bash', wait=False, cwd=None, rules=None, gated=Non
     return line
 
 
-def hook_reply(data):
-    """The answer to a PreToolUse event, or None to leave the command alone."""
-    shell = {'Bash': 'bash', 'PowerShell': 'powershell'}.get(data.get('tool_name'))
+def hook_reply(data, refuse=False, bash_runs='bash'):
+    """The answer to a PreToolUse event, or None to leave the command alone.
+
+    refuse: for an agent whose hooks take a rewrite only together with permissionDecision "allow", where that may also
+    approve a command the user was meant to approve. It gets a refusal that names the lane command to run instead, and
+    sends that as a new call, which its own sandbox and approvals decide like any other. Such an agent's shell calls
+    can run for a long time, so the job waits its turn instead of giving up after foreground_wait_s.
+    bash_runs: the shell behind a tool named "Bash" (some agents call their shell tool that even where it runs
+    PowerShell)."""
+    shell = {'Bash': bash_runs, 'PowerShell': 'powershell'}.get(data.get('tool_name'))
     tool_input = data.get('tool_input') or {}
     command = tool_input.get('command')
     if not shell or not isinstance(command, str) or os.environ.get('HEAVYGATE') == 'off':
         return None
-    wait = bool(tool_input.get('run_in_background'))   # a foreground call must not sit in a queue until its timeout
+    wait = refuse or bool(tool_input.get('run_in_background'))   # a foreground call must not sit in a queue until its timeout
     new = hook_rewrite(command, shell, wait, data.get('cwd') or os.getcwd())
     if new is None:
         return None
+    if refuse:
+        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                       'permissionDecisionReason':
+            'HeavyGate: this is a heavy command, so it runs on its lane (one heavy job at a time, under the RAM '
+            'ceiling). Run this instead, exactly as written, with the same permissions you would have asked for; it '
+            'waits its turn if the lane is busy:\n' + new}}
     note = 'HeavyGate put this heavy command on its lane.' + ('' if wait else (
         f' It waits up to {int(settings()["foreground_wait_s"])} s for a slot; exit {BUSY_EXIT} means both slots stayed busy: '
         f'run it again in the background and it will wait its turn.'))
@@ -2676,7 +2901,7 @@ def cmd_hook(a):
     except Exception as e:
         print(f'heavy hook: could not start the RAM guard: {e}', file=sys.stderr)
     try:   # a hook that fails must never cost anyone their command
-        reply = hook_reply(json.load(sys.stdin))
+        reply = hook_reply(json.load(sys.stdin), refuse=a.refuse, bash_runs=a.bash_runs)
         if reply:
             print(json.dumps(reply))
     except Exception as e:
@@ -2911,8 +3136,9 @@ def status_text(snap):
             extra += f"  {j['threads']} threads"
         if 'usual_s' in j:
             extra += f"  {eta_note(j)}"
+        by = heavyagent.label(j.get('by'), long=True)
         return (f"    {label:16s} {j['name']:{w}s} {fmt_secs(j['for_s']) if j['for_s'] is not None else '?':>6s}{extra}"
-                f"  pid {j['pid'] or '?'}  {j['cwd']}")
+                f"  pid {j['pid'] or '?'}  {j['cwd']}" + (f"\n    {'':16s} by {by}" if by else ''))
 
     for L in snap['lanes']:
         j, q = L['job'], L['queue']
@@ -3006,12 +3232,88 @@ def cmd_watch(a):
         return 0
 
 
-def cmd_log(a):
+def read_runs():
+    """Every run in runs.jsonl, oldest first; a line that isn't JSON (a crash mid-write) is skipped, not fatal."""
+    rows = []
     try:
-        with open(os.path.join(home(), 'runs.jsonl'), encoding='utf-8') as f:
-            rows = [json.loads(x) for x in f if x.strip()]
-    except (OSError, ValueError):
-        rows = []
+        with open(os.path.join(home(), 'runs.jsonl'), encoding='utf-8', errors='replace') as f:
+            for x in f:
+                try:
+                    r = json.loads(x)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    rows.append(r)
+    except OSError:
+        pass
+    return rows
+
+
+NO_AGENT = 'no agent (by hand, or before 1.38)'
+
+
+def agent_totals(rows, since=None):
+    """Builds per coding agent and model: [{'who', 'agent', 'model', 'builds', 'ran_s', 'waited_s', 'failed',
+    'peak_mb', 'last', 'efforts', 'speeds', 'machines'}], most build time first. since: an ISO time; older runs are
+    left out. GitHub Actions runs (cloud) are not agents' builds here and are left out."""
+    out = {}
+    for r in rows:
+        if r.get('lane') == 'cloud':
+            continue
+        when = r.get('started') or r.get('queued') or ''
+        if since and when < since:
+            continue
+        by = r.get('by') or {}
+        agent = by.get('agent') or ''
+        who = heavyagent.label({'agent': agent, 'model': by.get('model')}, long=True) if agent else NO_AGENT
+        g = out.setdefault(who, {'who': who, 'agent': agent, 'model': by.get('model') or '', 'builds': 0,
+                                 'ran_s': 0.0, 'waited_s': 0.0, 'failed': 0, 'peak_mb': 0, 'last': '',
+                                 'efforts': {}, 'speeds': {}, 'machines': {}})
+        g['builds'] += 1
+        g['ran_s'] += float(r.get('ran_s') or 0)
+        g['waited_s'] += float(r.get('waited_s') if r.get('waited_s') is not None else
+                               (r.get('lane_wait_s') or 0) + (r.get('ram_wait_s') or 0))
+        if r.get('exit') not in (0, None):
+            g['failed'] += 1
+        g['peak_mb'] = max(g['peak_mb'], int(r.get('job_peak_mb') or 0))
+        g['last'] = max(g['last'], when)
+        for key, val in (('efforts', by.get('effort')), ('speeds', by.get('speed'))):
+            if val:
+                g[key][val] = g[key].get(val, 0) + 1
+        where = r.get('pool') or 'here'
+        g['machines'][where] = g['machines'].get(where, 0) + 1
+    return sorted(out.values(), key=lambda g: (g['who'] == NO_AGENT, -g['ran_s']))
+
+
+def agent_lines(groups, days):
+    """The per-agent table as text lines (heavy log --by-agent, and the tray menu)."""
+    if not groups:
+        return [f'no builds in the last {days} days' if days else 'no builds yet']
+    w = max(14, min(44, max(len(g['who']) for g in groups)))
+    lines = [f'{"agent · model":{w}s} {"builds":>6s} {"ran":>7s} {"waited":>7s} {"failed":>6s} {"peak RAM":>8s}  '
+             'last            where']
+    for g in groups:
+        where = ', '.join(f'{m} {n}' for m, n in sorted(g['machines'].items(), key=lambda x: -x[1]))
+        peak = (f"{g['peak_mb'] / 1024:.1f} GB" if g['peak_mb'] >= 103 else '<0.1 GB') if g['peak_mb'] else '-'
+        last = g['last'][5:16].replace('T', ' ')
+        lines.append(f"{g['who'][:w]:{w}s} {g['builds']:6d} {fmt_secs(g['ran_s']):>7s} {fmt_secs(g['waited_s']):>7s} "
+                     f"{g['failed']:6d} {peak:>8s}  {last:15s} {where}")
+    return lines
+
+
+def cmd_log(a):
+    if getattr(a, 'by_agent', False):
+        days = a.days
+        since = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - days * 86400)) if days else None
+        groups = agent_totals(read_runs(), since)
+        if a.json:
+            print(json.dumps({'days': days, 'since': since, 'agents': groups}, indent=2))
+            return 0
+        print(f'Builds by agent, ' + (f'last {days} days (since {since[5:10]})' if days else 'all time'))
+        for line in agent_lines(groups, days):
+            print('  ' + line)
+        return 0
+    rows = read_runs()
     rows += [dict(r, lane='cloud') for r in heavycloud.read_runs_log(home())]   # builds that ran on GitHub
     rows.sort(key=lambda r: r.get('started') or r.get('queued') or '')
     if not rows:
@@ -3033,7 +3335,8 @@ def cmd_log(a):
                   f'{str(r.get("exit")):>4s}  on {r["pool"]}, sent {r.get("sent_files", 0)} files '
                   f'({r.get("sent_mb", 0):g} MB, {r.get("send_s", 0):g}s)'
                   + (f', back {r["back_files"]} ({r.get("back_mb", 0):g} MB)' if r.get('back_files') is not None else '')
-                  + f'  {r["name"]}' + ('  !' + r['warning'] if r.get('warning') else ''))
+                  + f'  {r["name"]}' + ('  !' + r['warning'] if r.get('warning') else '')
+                  + (f"  [{heavyagent.label(r['by'])}]" if r.get('by') else ''))
             continue
         gm = f"{r['gpu_util_max']:.0f}%" if r.get('gpu_util_max') is not None else '-'
         if 'lane_wait_s' in r:
@@ -3045,7 +3348,8 @@ def cmd_log(a):
               f'{str(r.get("cpu_max")) + "%":>7s} {gm:>7s} {r.get("threads") or "-":>3}  {r["name"]}'
               + (f'  {r["disk_drive"]} {-r["disk_used_gb"]:+.1f} GB' if r.get('disk_drive') and r.get('disk_used_gb')
                  and abs(r['disk_used_gb']) >= 0.1 else '')
-              + ('  !' + r['warning'] if r.get('warning') else ''))
+              + ('  !' + r['warning'] if r.get('warning') else '')
+              + (f"  [{heavyagent.label(r['by'])}]" if r.get('by') else ''))
     if old:
         print('* run from HeavyGate 1.0.0, which kept queue time and RAM wait as one total')
     return 0
@@ -3895,6 +4199,10 @@ def main(argv=None):
     w.add_argument('-s', '--every', type=float, default=2.0, help='seconds between refreshes (default 2)')
     lg = sub.add_parser('log', help='recent runs')
     lg.add_argument('-n', type=int, default=20)
+    lg.add_argument('--by-agent', action='store_true',
+                    help='totals per coding agent and model: builds, time, waits, failures, peak RAM, where they ran')
+    lg.add_argument('--days', type=int, default=7, help='--by-agent: how far back (0: all time; default 7)')
+    lg.add_argument('--json', action='store_true', help='--by-agent: as JSON')
     sp = sub.add_parser('stop', help='end the job holding a lane and everything it started')
     sp.add_argument('lane', choices=LANES)
     fr = sub.add_parser('free', help='stop idle Gradle/Kotlin daemons, unload Ollama models')
@@ -3909,6 +4217,11 @@ def main(argv=None):
     hk = sub.add_parser('hook', help='agent hook: JSON in, heavy commands go through auto; with -- COMMAND, a dry run')
     hk.add_argument('--shell', choices=['bash', 'powershell'], default='bash', help='the shell of a dry run')
     hk.add_argument('--wait', action='store_true', help='dry run of a background call, which waits its turn')
+    hk.add_argument('--refuse', action='store_true',
+                    help='refuse a heavy command and name the lane command to run instead of rewriting it (for agents '
+                    'whose hooks can only rewrite a command by also approving it); the job waits its turn')
+    hk.add_argument('--bash-runs', choices=['bash', 'powershell'], default='bash',
+                    help='the shell behind a tool named "Bash" (some agents run PowerShell under that name)')
     aps = sub.add_parser('apps', help='your apps using memory here; --close NAME closes them to make room for a build',
                          description='Lists the signed-in user\'s own apps by memory (never Windows, HeavyGate, Python, '
                          'SSH or a running lane job). --close asks each named app to close and ends it after 8 s if it '
@@ -3953,9 +4266,9 @@ def main(argv=None):
     cl.add_argument('--count', dest='n_runs', type=int, default=12, help='runs: how many (default 12)')
     po = sub.add_parser('pool', help='your other machines as more cpu lanes, over SSH (heavypool.py)',
                         description='list (default): ask every worker now. add NAME USER@HOST: a worker (--key, --port, '
-                        '--reserve-mb, --heavy). remove NAME. install NAME / tray NAME (Windows workers: copy HeavyGate, show its tray there). auto on|off: send pool_kinds jobs (Gradle) to a ready '
+                        '--reserve-mb, --heavy). remove NAME. install NAME / tray NAME (Windows workers: copy HeavyGate, show its tray there). test [NAME]: check the connection step by step (name, ping, SSH port, key, login, HeavyGate, ready). auto on|off: send pool_kinds jobs (Gradle) to a ready '
                         'worker. One job: heavy cpu --pool[=NAME] -- COMMAND.')
-    po.add_argument('action', nargs='?', default='list', choices=['list', 'add', 'remove', 'auto', 'install', 'tray'])
+    po.add_argument('action', nargs='?', default='list', choices=['list', 'add', 'remove', 'auto', 'install', 'tray', 'test'])
     po.add_argument('name', nargs='?', help='the worker (add/remove/list), or on|off (auto)')
     po.add_argument('host', nargs='?', help='add: USER@HOST or a Host from your ssh config')
     po.add_argument('--key', help='add: the SSH private key file')
@@ -3988,6 +4301,7 @@ def main(argv=None):
     pk.add_argument('--cap-mb', type=int)
     pk.add_argument('--lane', default='cpu', choices=['cpu', 'gpu'])
     pk.add_argument('--desktop', action='store_true')
+    pk.add_argument('--fresh', choices=['all', 'dotnet'], help='run: first remove what earlier jobs left')
     pk.add_argument('--from', dest='from_host', default='', help='run: the machine that sent it (its strip says so)')
     ca = sub.add_parser('cache', help='a shared Gradle build cache on a pool worker (heavycache.py)',
                         description='status (default): entries, size, hits, asleep or awake (asked over ssh). setup '
@@ -3995,9 +4309,9 @@ def main(argv=None):
                         'first request, stopped after cache_idle_min idle; a new password). on | off: every Gradle '
                         'build on this PC and the pool workers uses it through ssh, or not. remove: off, and the '
                         "server's socket and service removed. serve: the server itself. tunnel: this PC's ssh link "
-                        'in the foreground (the tray runs it).')
+                        'in the foreground (the tray runs it). test: check it step by step when the tray says link down.')
     ca.add_argument('action', nargs='?', default='status',
-                    choices=['status', 'setup', 'on', 'off', 'remove', 'serve', 'tunnel', '_host', '_host-remove',
+                    choices=['status', 'setup', 'on', 'off', 'remove', 'serve', 'tunnel', 'test', '_host', '_host-remove',
                              '_client-on', '_client-off'])
     ca.add_argument('name', nargs='?', help='setup: the pool worker that runs it')
     ca.add_argument('--json', action='store_true')

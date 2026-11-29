@@ -1,5 +1,103 @@
 # HeavyGate changelog
 
+## 1.40.2 (2026-11-29)
+
+- **Fixed: a project reached by another spelling of its path never left this PC.** Run from a folder given by a short
+  Windows name (`RUNNER~1`) or through a junction or link, a pool job saw the folder as outside its own project and ran
+  here. Paths are now compared in one spelling.
+
+## 1.40.1 (2026-11-28)
+
+- **Fixed: a moved job could bring back only part of its output.** Files were judged "made by this job" by their
+  time, and `dotnet publish` copies most of a publish folder with the original, old times (6 of 343 came back, and
+  the deploy that copied the folder broke a service). The worker now clears what earlier jobs left, lists what is
+  there as the job starts, and brings back everything new or changed. `dotnet` trips (also `--pool` and auto) start
+  with empty `bin` folders. Workers need 1.40.1.
+- A moved script that made an `.apk` or `.aab` brings nothing back and runs here, so it is signed here.
+- A job with git-ignored files under `src` stays here. `obj` folders are not brought back by a moved job.
+
+## 1.40.0 (2026-11-28)
+
+- **A job that would wait here moves to a worker.** When its lane is taken, this PC is short of RAM for it, or (gpu
+  lane) the graphics card has under `pool_move_vram_mb` free, the pool workers are asked (again every
+  `pool_move_every_s`) and the job goes to the one with the most room that can start it now. Both lanes, and not only
+  Gradle, dotnet and cargo: Python, Node, Blender, pwsh and project scripts in a git checkout move too, and bring back
+  the files they made or changed (never over one edited here since it was sent).
+- A moved job that fails on the worker (or runs over `pool_move_max_min`) is run here after all, and once it passes
+  here that command is not sent to that worker again for `pool_move_forget_days`.
+- A worker takes one job of a project at a time (two would write the same copy); the next goes to another worker or
+  waits. This also covers `--pool` and auto trips.
+- It stays here with `--no-pool`, with `pool_auto` or `pool_move` off, with shell operators, with a path outside the
+  project, or with a `pool_move_skip` word (publishing, installing, speed measurements). Workers need 1.40.0.
+
+## 1.39.0 (2026-11-26)
+
+- **Builds by agent.** `heavy log --by-agent` totals the builds per coding agent and model: how many, time run,
+  time waited, failures, peak RAM, the last one and where they ran (this PC or which pool worker). `--days N` sets
+  how far back (default 7; 0 for all time), `--json` for other tools. The tray menu has the same as
+  **Builds by agent (7 days)**. Runs from before 1.38 (and builds started by hand) are one "no agent" line; GitHub
+  Actions runs are left out.
+- `heavy log` skips a line of the run log that isn't JSON (a crash mid-write) instead of showing nothing.
+
+## 1.38.1 (2026-11-26)
+
+- **The agent closest to the job is the one named.** An agent started from another one (Codex run from a Claude
+  Code shell) inherits that one's environment, and the job was credited to the outer agent. The process tree now
+  decides, and the environment only when no agent process is found. Found on a live Codex run.
+- A job that runs without a lane (an agent's sandbox account can't write the lane folder) now says who started it:
+  "started by Codex · gpt-6.1-terra · medium · fast".
+
+## 1.38.0 (2026-11-26)
+
+- **Which agent started a build, on which model, effort and speed.** Each lane job, and each job sent to a pool
+  worker, records the coding agent behind it. The strip shows it under the job ("by: Claude Code · claude-opus-5-5 ·
+  medium · standard"), as do the tray menu's lane details, `heavy status` and `heavy log`.
+  - Claude Code: from its shell's environment (effort) and its session file (model; speed standard or fast).
+  - Codex: a Codex process above the job; model and effort from its newest session in that folder, else its
+    config.toml; speed from service_tier (priority shows as fast).
+  - Copilot CLI and Gemini CLI: from their environment or process, model from their own settings file. Not tried
+    here yet (neither is installed).
+  - Only local files and the job's own environment are read. A job with no agent behind it shows nothing.
+
+## 1.37.0 (2026-11-26)
+
+- **Test a connection, step by step.** When a pool worker is down or the build cache says "link down", its row in the
+  all-lanes view has a **test** link, and the tray menu has **Test a connection** for every worker and the cache. It opens
+  a window that runs the steps one by one and shows each as it finishes; the first failure says what to fix. It only
+  looks, nothing is changed. **Copy report** puts the text on the clipboard.
+  - A worker: name lookup, ping (no reply is only a warning: firewalls drop it), the SSH port (refused = no SSH server;
+    no answer = firewall when it pings, otherwise off/asleep/moved), the key file, the SSH login (host key changed,
+    first contact, key refused, key readable by others, closed early), HeavyGate there (missing or another version),
+    ready for jobs.
+  - The SSH port step also tries the name's other addresses. One that never answers (a Windows machine's IPv6
+    link-local address behind a firewall rule for IPv4 only) makes every login wait out a whole timeout first, and
+    can fail one outright; it is a warning with the firewall fix.
+  - The build cache: set up and used here, its machine takes SSH logins, this PC's link on 127.0.0.1, the cache
+    answering (a wrong password is named).
+  - The same from the command line: `heavy pool test [NAME]` and `heavy cache test` (exit 1 when a step fails).
+- **The worker list survives a crash.** `pool.json` is flushed to disk before it replaces the old one, and a last good
+  copy is kept as `pool.json.bak`; when `pool.json` can't be read, the copy is used. A Windows crash seconds after a save
+  had left it as zero bytes, which emptied the pool and took the build cache's link down ("link down" on the cache row).
+
+## 1.36.0 (2026-11-24)
+
+- **Connect to a worker that didn't answer.** In the all-lanes view, a pool worker that was unreachable (or not asked
+  yet) has a **connect** link that asks it again now, on a thread, with the usual login retries and key check; the row
+  says "connecting…" meanwhile. The tray menu lists the same as "Connect to NAME (why)".
+- **Why a worker is unreachable, in plain words**, from ssh's own error: "on, but its SSH server is off (start OpenSSH
+  Server there)" for a refused connection, "not on the network: off, asleep or its Wi-Fi is down" for a timeout, "it
+  refused the key", "its name is not known here". The strip and menu show it; `heavy pool` prints it under the raw error.
+
+## 1.35.0 (2026-11-24)
+
+- **`heavy hook --refuse`** for agents whose hooks can rewrite a command only by also allowing it, which may skip the
+  user's approval. The hook refuses the heavy command and names the lane command to run instead; the agent sends that
+  as a new call, so its own sandbox and approvals still decide it. The job waits its turn (no `--wait-max`), since such
+  an agent's shell calls can run long. The lane command it names is already gated, so it isn't refused again.
+- **`heavy hook --bash-runs powershell`** for an agent whose shell tool is named `Bash` but runs PowerShell.
+- **A job from a sandbox account runs instead of failing.** When the account can read the state folder but not write it,
+  `heavy cpu|gpu|auto` says so and runs the command at once, without a lane but still under the RAM cap.
+
 ## 1.34.0 (2026-11-22)
 
 - **Auto mode can send .NET and Rust builds** (`"pool_kinds": ["gradle", "dotnet", "cargo"]`), and they come back

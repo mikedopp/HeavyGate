@@ -47,6 +47,17 @@ DEFAULTS = {
     # Auto mode keeps a job here when a word of it contains one of these: publish uploads from this PC, and
     # install/connected/device tasks need the phone plugged in here. Without pool_resign, release, sign and bundle too.
     'pool_auto_skip': ['publish', 'install', 'connected', 'device'],
+    # A job that would have to wait here (lane taken, short of RAM or graphics memory) moves to a worker that can start
+    # it now (heavymove.py). Only with pool_auto on.
+    'pool_move': True,
+    'pool_move_after_s': 10,                    # waited this long: ask the workers
+    'pool_move_every_s': 30,                    # and again this often while it still waits
+    'pool_move_vram_mb': 2000,                  # a gpu job with less graphics memory free here than this counts as busy
+    'pool_move_max_min': 30,                    # a moved job still going after this is stopped and run here; 0 = no limit
+    'pool_move_forget_days': 7,                 # how long a command that failed on a worker is kept off it
+    # Not a build tool and has one of these in a file or word of it: it stays (it publishes, or measures this PC).
+    'pool_move_skip': ['publish', 'install', 'upload', 'deploy', 'push', 'release', 'perf', 'bench', 'fps',
+                       'shutdown', 'desktop_check'],
     'pool_ssh_timeout_s': 8,
     'pool_max_send_mb': 400,                    # a trip that would send more stays here
 }
@@ -56,7 +67,12 @@ MANIFEST = '.heavypool.json'
 START = '.heavypool-start'
 PIDFILE = '.heavypool-run.pid'
 SUMS = '.heavypool-sha256.json'
-OWN = {META, MANIFEST, START, PIDFILE, SUMS}
+BEFORE = '.heavypool-before.json'               # every file in the worker's copy as a job found it
+OWN = {META, MANIFEST, START, PIDFILE, SUMS, BEFORE}
+KEPT_DIRS = {'node_modules', '.gradle', '.git', '.cxx'}   # a fresh run keeps these caches
+NOT_OUTPUT = {'node_modules', '__pycache__', 'obj', '.vs', '.pytest_cache'}   # never brought back by a moved job
+APPS = ('.apk', '.aab')                         # signed by whoever built them
+FRESH_SINCE = (1, 40, 1)                        # the first worker version that can clear leftovers before a job
 SKIP_DIRS = {'.git', '.gradle', 'build', 'node_modules', '.idea', '.vs', 'bin', 'obj', 'dist', 'out', 'target',
              '.venv', 'venv', '__pycache__', '.cxx', '.externalNativeBuild'}
 SKIP_FILES = {'local.properties'}
@@ -80,22 +96,40 @@ def pool_path(home):
 
 
 def load(home):
-    try:
-        with open(pool_path(home), encoding='utf-8') as f:
-            d = json.load(f)
-    except (OSError, ValueError):
+    """The worker list. When pool.json can't be read (a crash mid-write once left it all zero bytes, which emptied
+    the pool and took the build cache's link down), the last good copy, pool.json.bak, is used."""
+    d = {}
+    for path in (pool_path(home), pool_path(home) + '.bak'):
+        try:
+            with open(path, encoding='utf-8') as f:
+                d = json.load(f)
+            if isinstance(d, dict) and isinstance(d.get('workers'), dict):
+                break
+        except (OSError, ValueError):
+            d = {}
+    if not isinstance(d, dict):
         d = {}
     if not isinstance(d.get('workers'), dict):
         d['workers'] = {}
     return d
 
 
+def _write_synced(path, text):
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())   # on disk before it replaces anything: a crash then leaves the old file, not zeros
+
+
 def save(home, d):
     os.makedirs(home, exist_ok=True)
-    tmp = pool_path(home) + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(d, f, indent=2)
+    text = json.dumps(d, indent=2)
+    tmp = pool_path(home) + f'.{os.getpid()}.{threading.get_ident()}.tmp'   # threads and processes save at once
+    _write_synced(tmp, text)
     os.replace(tmp, pool_path(home))
+    bak = pool_path(home) + '.bak'
+    _write_synced(tmp, text)
+    os.replace(tmp, bak)
 
 
 def add(home, name, host, key=None, port=None, reserve_mb=None, heavy=None, os_name=None):
@@ -335,11 +369,26 @@ def last_line(text):
     return lines[-1] if lines else ''
 
 
+def reach_hint(err):
+    """What ssh's own failure means in plain words, or ''. "Connection refused" means the machine answered but nothing
+    takes SSH logins there; a timeout or no route means it isn't on the network (off, asleep, Wi-Fi down)."""
+    e = (err or '').lower()
+    if 'refused' in e and 'permission' not in e:
+        return 'on, but its SSH server is off (start OpenSSH Server there)'
+    if any(k in e for k in ('timed out', 'no route', 'host is down', 'network is unreachable', 'host unreachable')):
+        return 'not on the network: off, asleep or its Wi-Fi is down'
+    if 'could not resolve' in e or 'name or service not known' in e:
+        return 'its name is not known here'
+    if 'permission denied' in e:
+        return 'it refused the key'
+    return ''
+
+
 def info(w, s):
-    """What the worker says about itself (worker_info), or {'ok': False, 'why': ...}."""
+    """What the worker says about itself (worker_info), or {'ok': False, 'why': ..., 'hint': plain words or ''}."""
     code, out, err = run_ssh(w, ['pool-worker', 'info'], s, timeout=int(s.get('pool_ssh_timeout_s', 8)) + 30)
     if code == 255:
-        return {'ok': False, 'why': 'unreachable: ' + (last_line(err) or 'ssh failed')}
+        return {'ok': False, 'why': 'unreachable: ' + (last_line(err) or 'ssh failed'), 'hint': reach_hint(err)}
     if code == 124:
         return {'ok': False, 'why': 'no answer in time'}
     if code != 0:
@@ -462,9 +511,9 @@ def out_patterns(tokens, kind, cwd, root):
                 dirs.append((f, x.split('=', 1)[1]))
     pats, outside = [], []
     for f, d in dirs:
-        full = os.path.normpath(os.path.join(cwd, d))
-        rel = os.path.relpath(full, root).replace(os.sep, '/') if os.path.splitdrive(full)[0].lower() == \
-            os.path.splitdrive(root)[0].lower() else '..'
+        full = real(os.path.join(cwd, d))
+        rel = os.path.relpath(full, real(root)).replace(os.sep, '/') if os.path.splitdrive(full)[0].lower() == \
+            os.path.splitdrive(real(root))[0].lower() else '..'
         if rel == '..' or rel.startswith('../'):
             outside.append(d)
         elif f == '--target-dir':   # cargo's own layout: only the finished programs, not the incremental files
@@ -532,16 +581,22 @@ def _listdir(d):
 
 
 # the project's files --------------------------------------------------------------------------------------------------
+def real(path):
+    """One spelling of a path: links and junctions followed, a Windows short name (RUNNER~1) written out. Two spellings
+    of the same folder would otherwise look like one outside the other."""
+    return os.path.normpath(os.path.realpath(path))
+
+
 def project_root(cwd):
     """The git checkout the job runs in (so ../shared files come along), else the folder itself."""
     try:
         r = subprocess.run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], capture_output=True, text=True,
                            timeout=20, creationflags=NO_WINDOW)
         if r.returncode == 0 and r.stdout.strip():
-            return os.path.normpath(r.stdout.strip())
+            return real(r.stdout.strip())
     except (OSError, subprocess.TimeoutExpired):
         pass
-    return os.path.normpath(cwd)
+    return real(cwd)
 
 
 def project_key(root):
@@ -621,7 +676,7 @@ def unsent_inputs(root, gradle_dir):
     if r.returncode:
         return []
     names, inside = set(), set()
-    grel = os.path.relpath(gradle_dir, root).replace(os.sep, '/')
+    grel = os.path.relpath(real(gradle_dir), real(root)).replace(os.sep, '/')
     prefix = '' if grel == '.' else grel.rstrip('/') + '/'
     listed = [x for x in r.stdout.decode('utf-8', 'replace').split('\0') if x]
     folders = [x for x in listed if x.endswith('/')]
@@ -740,8 +795,8 @@ def extra_files(root, paths):
     the project or missing."""
     out = []
     for p in paths or []:
-        full = os.path.abspath(p if os.path.isabs(p) else os.path.join(root, p))
-        rel = os.path.relpath(full, root).replace(os.sep, '/')
+        full = real(p if os.path.isabs(p) else os.path.join(root, p))
+        rel = os.path.relpath(full, real(root)).replace(os.sep, '/')
         if rel.startswith('..') or os.path.isabs(rel):
             raise PoolError(f'--send {p}: not inside the project ({root}); a trip sends only the project')
         if os.path.isfile(full):
@@ -818,19 +873,21 @@ def send(w, s, root, key, extra=None):
     if code != 0:
         raise PoolError(f'copying the project failed (exit {code}): {last_line(e) or last_line(o)}')
     return {'files': len(changed), 'deleted': len(gone), 'bytes': size, 'secs': round(time.time() - t0, 1),
-            'total': len(local)}
+            'total': len(local), 'manifest': local}
 
 
 def back_path(home, key):
     return os.path.join(home, 'pool-back', key + '.json')
 
 
-def bring_back(w, s, root, key, patterns, home, always=()):
+def bring_back(w, s, root, key, patterns, home, always=(), made_only=False, sent=None):
     """The worker's files matching patterns that are missing here or changed there since they last came back, written
     under root after their SHA256 checks out. A clean here with the worker up to date still gets its APK back.
     always: patterns of a folder the command itself named (dotnet publish -o dist\\X), whose files come back whenever
     they differ from here, even with old times (publish copies files out of an up-to-date bin, keeping their times).
-    {'files': [rel], 'bytes', 'bad': [rel], 'error'}."""
+    made_only: only files the job just made or changed (a moved job's '**'), never an older one back again. sent: the
+    manifest the trip sent; a file edited here since then is kept as it is here.
+    {'files': [rel], 'bytes', 'bad': [rel], 'error', 'kept': [rel]}."""
     patterns = list(patterns) + [p for p in always if p not in patterns]
     code, out, err = run_ssh(w, ['pool-worker', 'sums', key, *patterns], s, timeout=300)
     if code != 0:
@@ -852,6 +909,17 @@ def bring_back(w, s, root, key, patterns, home, always=()):
     need = [rel for rel, sha in sums.items() if safe_parts(rel) and matches(rel, patterns)
             and ((rel in made or rel in had or (always and matches(rel, always)))
                  and (had.get(rel) != sha or not here(rel)))]
+    kept = []
+    if made_only:
+        need = [rel for rel in sums if safe_parts(rel) and rel in made and matches(rel, patterns) and not skipped(rel, False)
+                and not NOT_OUTPUT & set(rel.split('/')[:-1])]
+        apps = [rel for rel in need if rel.lower().endswith(APPS)]
+        if apps:   # nothing signs a script's app again here: a worker-signed one would not install over yours
+            return {'files': [], 'bytes': 0, 'bad': [], 'kept': [], 'error': None, 'apps': apps}
+        need = [rel for rel in need if not (os.path.isfile(os.path.join(root, *rel.split('/')))
+                                            and _sha256(os.path.join(root, *rel.split('/'))) == sums[rel])]
+        kept = [rel for rel in need if edited_here(root, rel, sent or {})]
+        need = [rel for rel in need if rel not in kept]
     got, bad, total, error = [], [], 0, None
     if need:
         for attempt in range(LOGIN_TRIES):
@@ -899,7 +967,18 @@ def bring_back(w, s, root, key, patterns, home, always=()):
             error = None
             login_wait(attempt)
     write_back(home, key, had, renamed)
-    return {'files': got, 'bytes': total, 'bad': bad, 'error': error}
+    return {'files': got, 'bytes': total, 'bad': bad, 'error': error, 'kept': kept}
+
+
+def edited_here(root, rel, sent):
+    """The file here is not the one the worker was working from: edited since it was sent, or a database that was never
+    sent. Bringing the worker's copy back over it would lose that."""
+    path = os.path.join(root, *rel.split('/'))
+    if not os.path.isfile(path):
+        return False
+    if rel not in sent:
+        return rel.lower().endswith(('.db', '.sqlite', '.sqlite3'))
+    return manifest(root, [rel]).get(rel) != sent[rel]
 
 
 def read_back(home, key):
@@ -938,10 +1017,10 @@ def localize(tokens, root, cwd):
         if not _absolute(val):
             out.append(t)
             continue
-        full = os.path.normpath(val)
+        full = real(val)
         try:
-            inside = os.path.relpath(full, root)
-            rel = os.path.relpath(full, cwd).replace(os.sep, '/')
+            inside = os.path.relpath(full, real(root))
+            rel = os.path.relpath(full, real(cwd)).replace(os.sep, '/')
         except ValueError:   # another drive
             inside = '..'
         if inside == '..' or inside.startswith('..' + os.sep) or os.path.isabs(inside):
@@ -969,6 +1048,48 @@ def gradle_dir(tokens, cwd):
         return cwd
     near = os.path.dirname(os.path.normpath(os.path.join(cwd, t[0])))
     return near if has(near) else cwd
+
+
+def version_of(inf):
+    try:
+        return tuple(int(x) for x in str(inf.get('version')).split('.'))
+    except ValueError:
+        return (0,)
+
+
+def claim_path(home, wname, key):
+    return os.path.join(home, 'pool-claim', f'{wname}-{key}.lock')
+
+
+def claimed(home, wname, key):
+    """Another live heavy has a trip out with this project to this worker."""
+    try:
+        with open(claim_path(home, wname, key), encoding='utf-8') as f:
+            return _alive(int(f.read().strip() or 0))
+    except (OSError, ValueError):
+        return False
+
+
+def claim(home, wname, key):
+    """A worker has one copy of a project, so one job of it at a time: two would write the same files and mix up what
+    each made. The lock file's path, or None when another job has it."""
+    path = claim_path(home, wname, key)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if claimed(home, wname, key):
+                return None
+            try:
+                os.remove(path)   # left by a heavy that was ended
+            except OSError:
+                return None
+            continue
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return path
+    return None
 
 
 def active_dir(home):
@@ -1028,11 +1149,12 @@ def _job_ssh(w, remote, s, stream):
 
 
 def trip(home, s, wname, w, inf, cwd, tokens, kind, name, say, why='', lane='cpu', stream=None, extra=None, back=None,
-         desktop=False):
+         desktop=False, by=None, on_success_only=False, made_only=False):
     """Send, run, bring back. Raises PoolError only before the job started there (it can still run here); after that
     the result is the run record, its 'exit' the job's own exit code (255: the connection was lost). extra: more paths
     to send (--send); back: more patterns to bring back (--back), brought back even when the job failed (a failing
     check's screenshots are what you want to see)."""
+    cwd = real(cwd)
     root = project_root(cwd)
     key = project_key(root)
     sub = os.path.relpath(cwd, root).replace(os.sep, '/')
@@ -1040,6 +1162,13 @@ def trip(home, s, wname, w, inf, cwd, tokens, kind, name, say, why='', lane='cpu
     if sub.startswith('..'):
         raise PoolError(f'{cwd} is not inside {root}')
     gdir = gradle_dir(tokens, cwd)
+    # Leftovers of an earlier job would hide what this one makes: publish copies keep their old times. A command that
+    # is no build tool starts from only what was sent; dotnet starts with empty bin folders.
+    fresh = 'all' if made_only else 'dotnet' if kind == 'dotnet' and '--no-build' not in tokens else None
+    if fresh and version_of(inf) < FRESH_SINCE:
+        if made_only:
+            raise PoolError(f"{wname} has HeavyGate {inf.get('version', '?')}: it needs 1.40.1 (heavy pool install)")
+        fresh = None
     cmd = for_worker(localize(tokens, root, cwd), kind, is_windows(w))
     if desktop and not is_windows(w):
         raise PoolError(f'--desktop needs a Windows worker ({wname} is not one)')
@@ -1050,15 +1179,19 @@ def trip(home, s, wname, w, inf, cwd, tokens, kind, name, say, why='', lane='cpu
     began = time.time()
     rec = {'name': name, 'lane': lane, 'pool': wname, 'host': w.get('host'), 'cwd': cwd,
            'project': os.path.basename(root.rstrip('\\/')), 'command': shlex.join(cmd)[:400], 'why': why,
-           'queued': time.strftime('%Y-%m-%dT%H:%M:%S'), 'pid': os.getpid(), 'started_ts': began}
+           'queued': time.strftime('%Y-%m-%dT%H:%M:%S'), 'pid': os.getpid(), 'started_ts': began, 'by': by}
+    lock = claim(home, wname, key)
+    if not lock:
+        raise PoolError(f'another job of this project is already on {wname}')
     _note(note, rec, 'sending')
     try:
         sent = send(w, s, root, key, extra)
     except BaseException:
-        try:
-            os.remove(note)
-        except OSError:
-            pass
+        for f in (note, lock):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
         raise
     say(f"to {wname}: sent {sent['files']} changed of {sent['total']} files ({sent['bytes'] / 1048576:.1f} MB) in "
         f"{sent['secs']:g}s; running there: {shlex.join(cmd)}")
@@ -1070,7 +1203,7 @@ def trip(home, s, wname, w, inf, cwd, tokens, kind, name, say, why='', lane='cpu
     _note(note, rec, 'running')
     remote = ['pool-worker', 'run', key, '--sub', sub, '-n', name, '--cap-mb', str(cap)] + \
         (['--lane', lane] if lane != 'cpu' else []) + (['--desktop'] if desktop else []) + \
-        ['--from', sender_name(), '--', *cmd]
+        (['--fresh', fresh] if fresh else []) + ['--from', sender_name(), '--', *cmd]
     try:
         p = None
         try:
@@ -1100,13 +1233,21 @@ def trip(home, s, wname, w, inf, cwd, tokens, kind, name, say, why='', lane='cpu
         if code == 255:
             rec['warning'] = f'lost the connection to {wname}; the job may still be running there (heavy pool)'
             say(rec['warning'])
-        elif code == 0 or (back and code != 130):
+        elif code == 0 or (back and code != 130 and not on_success_only):
             named = [] if code else out_patterns(tokens, kind, cwd, root)[0]
             patterns = ([] if code else list((s.get('pool_outputs') or {}).get(kind or 'any') or [])) + named + \
                 list(back or [])
             if patterns:
                 _note(note, rec, 'back')
-                b = bring_back(w, s, root, key, patterns, home, always=named)
+                b = bring_back(w, s, root, key, patterns, home, always=named, made_only=made_only,
+                               sent=sent.get('manifest'))
+                if b.get('apps'):
+                    rec['exit'] = 1
+                    rec['warning'] = (f"it made {', '.join(b['apps'][:3])}, which would be signed with {wname}'s key; "
+                                      f'nothing was brought back')
+                    say(rec['warning'])
+                if b.get('kept'):
+                    say(f"kept as they are here (changed here since the job was sent): {', '.join(b['kept'][:4])}")
                 rec['back_files'] = len(b['files'])
                 rec['back_mb'] = round(b['bytes'] / 1048576, 1)
                 if b['bad'] or b['error']:
@@ -1114,6 +1255,8 @@ def trip(home, s, wname, w, inf, cwd, tokens, kind, name, say, why='', lane='cpu
                         f"bringing the files back failed: {b['error']}"
                     rec['exit'] = rec['exit'] or 1
                     say(rec['warning'])
+                elif b.get('apps'):
+                    pass
                 elif b['files']:
                     shown = ', '.join(b['files'][:4]) + (f' and {len(b["files"]) - 4} more' if len(b['files']) > 4 else '')
                     say(f"brought back {len(b['files'])} files ({rec['back_mb']:g} MB, SHA256 checked): {shown}")
@@ -1141,10 +1284,11 @@ def trip(home, s, wname, w, inf, cwd, tokens, kind, name, say, why='', lane='cpu
                 else:
                     say('nothing new to bring back (the job changed no files matching ' + ', '.join(patterns) + ')')
     finally:
-        try:
-            os.remove(note)
-        except OSError:
-            pass
+        for f in (note, lock):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
     for k in ('started_ts', 'phase', 'phase_ts', 'sent_total'):
         rec.pop(k, None)
     return rec
@@ -1237,6 +1381,8 @@ def status_lines(summ, s):
     how = ('auto: ' + ', '.join(summ['kinds'] or []) + ' jobs go to a ready worker') if summ['auto'] else \
         'auto off; heavy cpu --pool sends a job'
     out = [f'  POOL ({how}):']
+    if summ['auto'] and s.get('pool_move'):
+        out.append('    any job that would wait here moves to a worker that can start it')
     for n, w in summ['workers'].items():
         inf = w.get('info')
         age = ''
@@ -1303,7 +1449,7 @@ def worker_info(hg):
             'gpu_lane': {'running': sum(1 for L in gpu if L['job']), 'queued': sum(len(L['queue']) for L in gpu)},
             'gpu': (hg.hardware_names() or {}).get('gpu'), 'windows': os.name == 'nt',
             'python': sys.version.split()[0],
-            'kinds': kinds, 'java': shutil.which('java'), 'android_sdk': android_sdk(), 'scope': scope_ok(),
+            'kinds': kinds, 'tools': __import__('heavymove').worker_tools(), 'java': shutil.which('java'), 'android_sdk': android_sdk(), 'scope': scope_ok(),
             'disk_free_gb': round(shutil.disk_usage(pool_home()).free / 1024 ** 3, 1),
             'disk_floor_gb': float(s['disk_floor_gb']),
             'cache': hg.heavycache.host_summary(s)}   # the build cache it serves, read without waking it (or None)
@@ -1450,7 +1596,50 @@ def desktop_runner(key):
     return code
 
 
-def worker_run(hg, key, sub, name, cap_mb, cmd, lane='cpu', desktop=False, from_host=''):
+def walk_copy(d):
+    """Every file of a project copy as (rel, path), its own bookkeeping left out. Links and junctions are not followed."""
+    for base, subdirs, fs in os.walk(d):
+        subdirs[:] = [x for x in subdirs if x not in ('.git', '.gradle', '.cxx') and not _linked(os.path.join(base, x))]
+        for f in fs:
+            path = os.path.join(base, f)
+            rel = os.path.relpath(path, d).replace(os.sep, '/')
+            if rel not in OWN:
+                yield rel, path
+
+
+def _linked(path):
+    return os.path.islink(path) or getattr(os.path, 'isjunction', lambda p: False)(path)
+
+
+def clear_leftovers(key, fresh):
+    """Before a fresh job: removes what earlier jobs left in the copy. 'all': everything that was not sent, caches
+    kept. 'dotnet': what is in bin folders and was not sent. OSError when one can't be removed."""
+    d = worker_dir(key)
+    sent = worker_manifest(key)
+    if not sent:
+        raise OSError('the list of what was sent is missing, so nothing can be told apart from leftovers')
+    for rel, path in list(walk_copy(d)):
+        parts = rel.split('/')[:-1]
+        if rel in sent or KEPT_DIRS & set(parts) or (fresh == 'dotnet' and 'bin' not in parts):
+            continue
+        os.remove(path)
+
+
+def note_before(key):
+    """What is there as the job starts, so worker_sums can tell what it made whatever times the files carry."""
+    d = worker_dir(key)
+    seen = {}
+    for rel, path in walk_copy(d):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        seen[rel] = [st.st_size, st.st_mtime_ns]
+    with open(os.path.join(d, BEFORE), 'w', encoding='utf-8') as f:
+        json.dump(seen, f)
+
+
+def worker_run(hg, key, sub, name, cap_mb, cmd, lane='cpu', desktop=False, from_host='', fresh=None):
     """Runs the command in the worker's own lane (cpu unless told), in the project copy, under a memory cap: a systemd
     scope on Linux; on Windows the lane's own Job Object (HeavyGate's RAM ceiling there). desktop: in the signed-in
     user's session (desktop_run)."""
@@ -1460,6 +1649,13 @@ def worker_run(hg, key, sub, name, cap_mb, cmd, lane='cpu', desktop=False, from_
         print(f'heavy pool: not a folder in the project: {sub!r}', file=sys.stderr)
         return 2
     cwd = os.path.join(d, *parts)
+    try:
+        if fresh:
+            clear_leftovers(key, fresh)
+        note_before(key)
+    except OSError as e:
+        print(f'heavy pool: could not clear what an earlier job left: {e}', file=sys.stderr)
+        return 2
     if not os.path.isdir(cwd):
         print(f'heavy pool: {cwd} is not there; was the project sent?', file=sys.stderr)
         return 2
@@ -1537,23 +1733,27 @@ def worker_stop(key):
 
 
 def worker_sums(key, patterns):
-    """{rel: [SHA256, made by the last run]} of every file in the project copy matching patterns."""
+    """{rel: [SHA256, made by the last run]} of every file in the project copy matching patterns. Made: not there as
+    the job started, or changed since (a copy that kept an old time is still new)."""
     d = worker_dir(key)
+    try:
+        with open(os.path.join(d, BEFORE), encoding='utf-8') as f:
+            before = json.load(f)
+    except (OSError, ValueError):
+        before = None
     try:
         since = os.stat(os.path.join(d, START)).st_mtime - 2
     except OSError:
         since = float('inf')
     out = {}
-    for base, subdirs, fs in os.walk(d):
-        subdirs[:] = [x for x in subdirs if x not in ('.git', '.gradle', '.cxx')]
-        for f in fs:
-            path = os.path.join(base, f)
-            rel = os.path.relpath(path, d).replace(os.sep, '/')
-            if rel not in OWN and matches(rel, patterns):
-                try:
-                    out[rel] = [_sha256(path), os.stat(path).st_mtime >= since]
-                except OSError:
-                    pass
+    for rel, path in walk_copy(d):
+        if matches(rel, patterns):
+            try:
+                st = os.stat(path)
+                made = st.st_mtime >= since if before is None else before.get(rel) != [st.st_size, st.st_mtime_ns]
+                out[rel] = [_sha256(path), made]
+            except OSError:
+                pass
     return out
 
 

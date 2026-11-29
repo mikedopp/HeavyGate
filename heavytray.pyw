@@ -44,6 +44,7 @@ import heavybar  # noqa: E402
 import heavycloud as hc  # noqa: E402
 import heavypool as hpool  # noqa: E402
 import heavycache as hcache  # noqa: E402
+import heavyagent as hagent  # noqa: E402
 
 GATE = os.path.join(HERE, 'heavygate.py')
 POLL_MS = 3000
@@ -79,6 +80,10 @@ CMD_CLOUD_STRIP, CMD_CLOUD, CMD_VIEW = 40, 41, 42
 CMD_APPS = 43
 FREE_RAM = 'action:free-ram'   # the strip's link to the free-RAM window
 CLOSE_APP = 'action:close:'    # + an app's name: that app's "close" link in the strip's list
+CONNECT = 'action:connect:'    # + a pool worker's name: its "connect" link when it was unreachable
+CMD_CONNECT = 300   # + index into the menu's "Connect to" items (up to 20)
+TEST = 'action:test:'    # + a pool worker's name, or 'cache': opens the step-by-step connection test (heavydiag.pyw)
+CMD_TEST = 330   # + index into the menu's "Test a connection" items (up to 20)
 APP_ROWS = 4                   # apps listed under the RAM line
 POOL_ASK_S = 60   # the all-lanes view asks the pool workers this often
 CMD_LINK = 200   # + index into the menu's GitHub links (up to 60)
@@ -368,6 +373,12 @@ def trips(st):
     return list(((st.get('pool') or {}).get('running')) or [])
 
 
+def by_row(by):
+    """The line under a job naming the coding agent that started it: agent, model, effort, speed (heavyagent)."""
+    text = hagent.label(by, long=True)
+    return [[('      by: ', 'dim'), (short(text, 96), 'name')]] if text else []
+
+
 def why_row(why):
     """The dim line under a job: why it runs where it does."""
     return [[('      why: ', 'dim'), (short(why, 96), 'dim')]] if why else []
@@ -391,6 +402,7 @@ def pool_rows(st, full=False):
                 bits.append(f"RAM cap there {r['ram_cap_mb'] / 1024:.1f} GB")
             bits.append(short(r.get('project') or os.path.basename(r.get('cwd') or ''), 24))
             rows.append([('      ' + ' · '.join(b for b in bits if b), 'dim')])
+        rows += by_row(r.get('by'))
         rows += why_row(r.get('why'))
     return rows
 
@@ -413,21 +425,79 @@ def cache_rows(st):
     if stt and not stt.get('error') and stt.get('awake') is not None:
         text = ('awake · ' if stt['awake'] else 'asleep · ') + text
     off = ' · not used here' if c.get('here') != 'on' else '' if c.get('relay', True) else ' · link down'
-    return [[('CACHE ', 'dim'), (c.get('host') or '?', 'name'), ('  ', 'dim'), (text, tag), (off, 'wait' if off else 'dim')]]
+    down = tag == 'stop' or off == ' · link down'
+    return [[('CACHE ', 'dim'), (c.get('host') or '?', 'name'), ('  ', 'dim'), (text, tag), (off, 'wait' if off else 'dim')]
+            + ([('   ', 'dim'), ('test', 'name', TEST + 'cache')] if down else [])]
 
 
-def worker_row(n, w, s):
-    """One idle pool worker for the all-lanes view, from what it said when last asked (never ssh here)."""
+def connect_items(st):
+    """Menu items for the pool workers that didn't answer when last asked: [(text, name)], name None for one being
+    asked now (shown greyed)."""
+    out = []
+    connecting = (st or {}).get('connecting') or ()
+    for n, w in (((st or {}).get('pool') or {}).get('workers') or {}).items():
+        inf = w.get('info') or {}
+        if n in connecting:
+            out.append((f'Connecting to {n}…', None))
+        elif not inf.get('ok'):
+            why = short(inf.get('hint') or inf.get('why') or 'not asked yet', 64)
+            out.append((f'Connect to {n}  ({why})', n))
+    return out
+
+
+def since_days(days):
+    return time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - days * 86400))
+
+
+def agent_menu_lines(groups):
+    """The tray's "Builds by agent" items, one sentence per agent and model (menus aren't monospaced)."""
+    if not groups:
+        return ['no builds in the last 7 days']
+    out = []
+    for g in groups:
+        bits = [f"{g['builds']} build" + ('s' if g['builds'] != 1 else ''), hg.fmt_secs(g['ran_s'])]
+        if g['failed']:
+            bits.append(f"{g['failed']} failed")
+        if g['waited_s'] >= 60:
+            bits.append(f"waited {hg.fmt_secs(g['waited_s'])}")
+        if g['peak_mb'] >= 103:
+            bits.append(f"peak {g['peak_mb'] / 1024:.1f} GB")
+        away = sum(n for m, n in g['machines'].items() if m != 'here')
+        if away:
+            bits.append(f'{away} on other machines')
+        out.append(f"{g['who']}:  " + ', '.join(bits))
+    return out
+
+
+def test_items(st):
+    """The tray menu's "Test a connection" items: every pool worker, then the build cache when one is set up.
+    [(text, target)]; a worker that didn't answer last time says so."""
+    out = []
+    for n, w in (((st or {}).get('pool') or {}).get('workers') or {}).items():
+        inf = w.get('info') or {}
+        out.append((f'{n}' + ('' if inf.get('ok') else '  (did not answer)' if inf else ''), n))
+    c = (st or {}).get('cache')
+    if c:
+        out.append((f"Build cache on {c.get('host') or '?'}" + ('' if c.get('relay', True) else '  (link down)'), 'cache'))
+    return out
+
+
+def worker_row(n, w, s, connecting=()):
+    """One idle pool worker for the all-lanes view, from what it said when last asked (never ssh here). One that
+    didn't answer gets a "connect" link: it asks that worker again now."""
     inf = w.get('info') or {}
     age = ''
     if inf.get('checked_ts'):
         m = (time.time() - inf['checked_ts']) / 60
         age = f' · asked {m:.0f}m ago' if m >= 1 else ' · asked just now'
+    if n in connecting:
+        return [('POOL ', 'dim'), (n, 'name'), ('  connecting…', 'wait'), (age, 'dim')]
+    link = [('   ', 'dim'), ('connect', 'name', CONNECT + n), ('  ', 'dim'), ('test', 'name', TEST + n)]
     if not inf:
-        return [('POOL ', 'dim'), (n, 'name'), ('  not asked yet', 'dim')]
+        return [('POOL ', 'dim'), (n, 'name'), ('  not asked yet', 'dim')] + link
     if not inf.get('ok'):
-        return [('POOL ', 'dim'), (n, 'name'), ('  ', 'dim'), (short(inf.get('why') or 'unreachable', 40), 'stop'),
-                (age, 'dim')]
+        return [('POOL ', 'dim'), (n, 'name'), ('  ', 'dim'),
+                (short(inf.get('hint') or inf.get('why') or 'unreachable', 64), 'stop'), (age, 'dim')] + link
     mine = {'reserve_mb': w['reserve_mb']} if w.get('reserve_mb') is not None else {}
     _, now, _ = hpool.judge(mine, inf, s, None, False, int((s.get('pool_expect_mb') or {}).get('gradle', 2500)))
     cpu = inf.get('cpu') or {}
@@ -508,9 +578,12 @@ def menu_lines(st):
             else:
                 out.append(f"     {j['state']}: {j['name']}  {took}{note}")
             out.append(f"        {j['cwd']}")
+            if j.get('by'):
+                out.append(f"        by {hagent.label(j['by'], long=True)}")
         for i, qj in enumerate(q, 1):
             note = f"  ·  {hg.eta_note(qj)}" if 'usual_s' in qj else ''
-            out.append(f"     queued #{i}: {qj['name']}  {hg.fmt_secs(qj['for_s'])}{note}")
+            by = f"  ·  {hagent.label(qj.get('by'))}" if qj.get('by') else ''
+            out.append(f"     queued #{i}: {qj['name']}  {hg.fmt_secs(qj['for_s'])}{note}{by}")
     if st.get('pool'):
         out.append(None)
         try:
@@ -559,6 +632,7 @@ def job_rows(lane, j, q):
     if 'need_mb' in j:
         rows.append([(f"      waiting for RAM: needs {j['need_mb'] / 1024:.1f} GB, "
                       f"{j['free_mb'] / 1024:.1f} free", 'wait')])
+    rows += by_row(j.get('by'))
     rows += why_row(j.get('why'))
     if q:
         names = ', '.join(short(x['name'], 24) for x in q[:2]) + (f' +{len(q) - 2} more' if len(q) > 2 else '')
@@ -598,7 +672,7 @@ def strip_lines(st, biggest=None):
         out = {r['pool'] for r in trips(st)}
         for n, w in (pool.get('workers') or {}).items():
             if n not in out:
-                rows.append(worker_row(n, w, st.get('settings') or {}))
+                rows.append(worker_row(n, w, st.get('settings') or {}, st.get('connecting') or ()))
         rows += cache_rows(st)
         # GitHub Actions is a lane too: always a row here, running, idle with the minutes left, or why it can't be read
         rows += cloud_rows(st.get('cloud')) or [[('CLOUD ', 'dim'), ('GitHub Actions not set up (heavy cloud)', 'dim')]]
@@ -839,6 +913,8 @@ class Strip:
         self.on_cancel = None   # set by the app: cancels "shut down when done"
         self.on_free_ram = None   # set by the app: opens the free-RAM window
         self.on_close_app = None  # set by the app: closes one app from the strip's list
+        self.on_connect = None    # set by the app: asks one pool worker again now
+        self.on_test = None       # set by the app: opens the connection test window for a worker or the cache
         self.top_now, self.alpha, self.fade_id, self.graph_w = None, 0.0, None, None
         self.animate, self.alpha_override = motion_on(), None   # the selftest pins both
         self.anchor = self.saved_anchor()
@@ -1077,6 +1153,14 @@ class Strip:
             if self.on_close_app:
                 self.on_close_app(url[len(CLOSE_APP):])
             return True
+        if url and url.startswith(CONNECT):   # an unreachable pool worker's "connect"
+            if self.on_connect:
+                self.on_connect(url[len(CONNECT):])
+            return True
+        if url and url.startswith(TEST):   # "test": the step-by-step connection test for a worker or the cache
+            if self.on_test:
+                self.on_test(url[len(TEST):])
+            return True
         if url and url.startswith('https://github.com/'):   # only links the tray built itself
             os.startfile(url)
             return True
@@ -1283,6 +1367,10 @@ class Tray:
             else:
                 u32.AppendMenuW(detail, MF_STRING, 0, line.replace('&', '&&'))
         u32.AppendMenuW(m, MF_STRING | MF_POPUP, detail, 'Lanes in detail')
+        agents = u32.CreatePopupMenu()
+        for line in agent_menu_lines(hg.agent_totals(hg.read_runs(), since_days(7))):
+            u32.AppendMenuW(agents, MF_STRING, 0, line.replace('&', '&&'))
+        u32.AppendMenuW(m, MF_STRING | MF_POPUP, agents, 'Builds by agent (7 days)')
         links = u32.CreatePopupMenu()
         self.app.links = []
         for item in github_links(st):
@@ -1292,6 +1380,20 @@ class Tray:
                 u32.AppendMenuW(links, MF_STRING, CMD_LINK + len(self.app.links), item[0].replace('&', '&&'))
                 self.app.links.append(item[1])
         u32.AppendMenuW(m, MF_STRING | MF_POPUP, links, 'GitHub links (open in the browser)')
+        self.app.connect_names = []
+        for text, n in connect_items(st):   # each pool worker that didn't answer: ask it again now
+            if n is None:
+                u32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, text.replace('&', '&&'))
+            elif len(self.app.connect_names) < 20:
+                u32.AppendMenuW(m, MF_STRING, CMD_CONNECT + len(self.app.connect_names), text.replace('&', '&&'))
+                self.app.connect_names.append(n)
+        tests = test_items(st)
+        self.app.test_names = [n for _, n in tests][:20]
+        if tests:
+            sub = u32.CreatePopupMenu()
+            for i, (text, n) in enumerate(tests[:20]):
+                u32.AppendMenuW(sub, MF_STRING, CMD_TEST + i, text.replace('&', '&&'))
+            u32.AppendMenuW(m, MF_STRING | MF_POPUP, sub, 'Test a connection')
         u32.AppendMenuW(m, MF_SEPARATOR, 0, None)
 
         for cid, text in ((CMD_WATCH, 'Close live view' if self.app.watch_open() else 'Open live view'),
@@ -1389,7 +1491,10 @@ class App:
         self.strip.on_view = self.toggle_view
         self.strip.on_free_ram = self.open_free_ram
         self.strip.on_close_app = self.close_app
+        self.strip.on_connect = self.connect_worker
+        self.strip.on_test = self.open_test
         self.closing = set()   # apps being closed from the strip's list, kept out of it meanwhile
+        self.connecting = set()   # pool workers being asked again from a "connect" link or menu item
         self.pool_asked = 0.0   # when the all-lanes view last asked the pool workers (in the background)
         self.relay, self.relay_tried = None, 0.0   # this PC's ssh link to the build cache (heavycache.Relay)
         self.meters = Meters()
@@ -1468,6 +1573,7 @@ class App:
         if st:
             st['cloud_alone'] = bool(self.prefs.get('cloud_strip', False))
             st['view'] = self.prefs.get('strip_view', 'use')
+            st['connecting'] = set(getattr(self, 'connecting', ()))
             if st['settings'].get('cache_url'):
                 n = st['settings'].get('cache_host')
                 w = ((st.get('pool') or {}).get('workers') or {}).get(n) or {}
@@ -1547,6 +1653,33 @@ class App:
                     hpool.check(hg.home(), s)
             except Exception as e:
                 log(f'asking the pool failed: {e!r}')
+        threading.Thread(target=ask, daemon=True).start()
+
+    def open_test(self, target):
+        """The connection test window for a pool worker or 'cache' (heavydiag.pyw): what fails and how to fix it."""
+        exe = sys.executable.replace('python.exe', 'pythonw.exe') if sys.executable.lower().endswith('python.exe')             else sys.executable
+        subprocess.Popen([exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'heavydiag.pyw'), target])
+
+    def connect_worker(self, n):
+        """A worker's "connect" (strip link or menu): ask it again now, on a thread. The ssh login is retried as
+        always, and a pool key Windows' ssh would refuse is fixed first. The row says connecting… meanwhile, then
+        shows what it answered."""
+        if n in self.connecting:
+            return
+        self.connecting.add(n)
+        self.pool_asked = time.time()   # the regular asking waits its turn
+        s = (self.state or {}).get('settings') or hg.settings()
+        if self.state:
+            self.poll()
+
+        def ask():
+            try:
+                r = hpool.check(hg.home(), s, names=[n]).get(n) or {}
+                log(f"connect to {n}: " + ('reachable' if r.get('ok') else r.get('why') or 'no answer'))
+            except Exception as e:
+                log(f'connect to {n} failed: {e!r}')
+            finally:
+                self.connecting.discard(n)
         threading.Thread(target=ask, daemon=True).start()
 
     def keep_relay(self, s):
@@ -1666,6 +1799,10 @@ class App:
             url = self.links[cid - CMD_LINK]
             if url.startswith('https://github.com/'):   # only links the tray built itself
                 os.startfile(url)
+        elif CMD_CONNECT <= cid < CMD_CONNECT + len(getattr(self, 'connect_names', [])):
+            self.connect_worker(self.connect_names[cid - CMD_CONNECT])
+        elif CMD_TEST <= cid < CMD_TEST + len(getattr(self, 'test_names', [])):
+            self.open_test(self.test_names[cid - CMD_TEST])
         elif cid == CMD_VIEW:
             self.toggle_view()
         elif cid == CMD_CLOUD_STRIP:
@@ -1753,10 +1890,13 @@ def sample_states():
             'why': 'auto: gradle job, server1 had the most room (4.9 GB free past its reserve)'}
     return {
         'busy': dict(base, free_mb=3890, low_ram=False, lanes=[
-            {'lane': 'gpu', 'job': job('GameDemo full', 'running', 252),
+            {'lane': 'gpu', 'job': job('GameDemo full', 'running', 252, by={
+                'agent': 'Claude Code', 'model': 'claude-opus-5-5', 'effort': 'high', 'speed': 'fast'}),
              'queue': [job('GameDemo race check', 'queued', 40), job('MapDemo shot', 'queued', 12)]},
             {'lane': 'cpu', 'job': job('AppDemo 0.4.1 build', 'running', 65,
-                                       why='cpu lane (rule 1: gradlew); kept here: bundleRelease needs this PC'),
+                                       why='cpu lane (rule 1: gradlew); kept here: bundleRelease needs this PC',
+                                       by={'agent': 'Codex', 'model': 'gpt-6.1-terra', 'effort': 'medium',
+                                           'speed': 'priority'}),
              'queue': []}]),
         'stalled': dict(base, free_mb=7400, low_ram=False, lanes=[
             {'lane': 'gpu', 'job': None, 'queue': []},
@@ -1785,7 +1925,11 @@ def sample_states():
                         'server2': {'host': 'me@server2', 'info': {
                             'ok': True, 'checked_ts': time.time() - 120, 'mem_free_mb': 6200, 'mem_total_mb': 7800,
                             'cpu': {'running': 0, 'slots': 2, 'queued': 0}, 'kinds': ['gradle'],
-                            'android_sdk': '/sdk', 'disk_free_gb': 80, 'disk_floor_gb': 15}}}}),
+                            'android_sdk': '/sdk', 'disk_free_gb': 80, 'disk_floor_gb': 15}},
+                        'laptop': {'host': 'me@laptop', 'info': {
+                            'ok': False, 'checked_ts': time.time() - 60,
+                            'why': 'unreachable: ssh: connect to host laptop port 22: Connection refused',
+                            'hint': hpool.reach_hint('Connection refused')}}}}),
     }
 
 

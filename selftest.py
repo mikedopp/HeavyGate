@@ -117,6 +117,16 @@ desktop_only = unittest.skipUnless(DESKTOP, 'needs a visible desktop: windows an
 os.environ.pop('HEAVYGATE_HELD', None)   # run inside a lane (a heavy split piece): the tests start their own lanes
 
 
+def socket_port_closed():
+    """A loopback port nothing listens on (bound then closed): connecting to it is refused at once."""
+    import socket
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
 def load_gate():
     spec = importlib.util.spec_from_file_location('heavygate_under_test', GATE)
     m = importlib.util.module_from_spec(spec)
@@ -540,6 +550,36 @@ class GateTests(unittest.TestCase):
             self.assertEqual((r.returncode, r.stdout), (0, ''), quiet)
         self.assertEqual(hook(json.dumps(call), HEAVYGATE='off').stdout, '')
 
+    def test_refusing_hook_names_the_lane_command(self):
+        def hook(text):
+            return subprocess.run([sys.executable, GATE, 'hook', '--refuse', '--bash-runs',
+                                   'powershell' if os.name == 'nt' else 'bash'], input=text, capture_output=True,
+                                  text=True, timeout=30, env=self.env)
+        call = {'tool_name': 'Bash', 'cwd': self.tmp, 'hook_event_name': 'PreToolUse', 'turn_id': 't',
+                'tool_input': {'command': 'cd app; dotnet publish -c Release'}}
+        out = json.loads(hook(json.dumps(call)).stdout)['hookSpecificOutput']
+        self.assertEqual((out['hookEventName'], out['permissionDecision']), ('PreToolUse', 'deny'))
+        self.assertNotIn('updatedInput', out)   # the agent's own sandbox and approvals decide the new call
+        new = out['permissionDecisionReason'].splitlines()[-1]
+        self.assertTrue(new.startswith('cd app; ' + ('& ' if os.name == 'nt' else '')), new)   # PowerShell on Windows
+        self.assertTrue(new.endswith(' auto -- dotnet publish -c Release'), new)
+        self.assertNotIn('--wait-max', new)   # waits its turn: that agent's shell calls can run long
+        call['tool_input']['command'] = new   # the command it names is left alone, so no loop
+        for quiet in (json.dumps(call), json.dumps({'tool_name': 'apply_patch', 'tool_input': {'command': 'cargo build'}})):
+            r = hook(quiet)
+            self.assertEqual((r.returncode, r.stdout), (0, ''), quiet)
+
+    def test_job_runs_without_a_lane_when_the_state_folder_is_read_only(self):
+        blocked = os.path.join(self.tmp, 'not-a-folder')
+        with open(blocked, 'w') as f:
+            f.write('x')   # a file where the folder should be: nothing can be written under it
+        r = subprocess.run([sys.executable, GATE, 'cpu', '-n', 'sandboxed', '--', sys.executable, '-c',
+                            'print("ran"); raise SystemExit(3)'], capture_output=True, text=True, timeout=60,
+                           env={**self.env, 'HEAVYGATE_DIR': blocked})
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn('ran', r.stdout)
+        self.assertIn('runs now without a lane', r.stderr)
+
     def test_rewritten_command_really_runs_on_its_lane(self):
         hg = load_gate()
         work = tempfile.mkdtemp(dir=self.tmp)
@@ -855,12 +895,14 @@ class GateTests(unittest.TestCase):
             self.assertTrue(s[k]['shown'] and s[k]['printed'])
             self.assertGreater(s[k]['bright_px'], 200)   # it really drew text, not a black box
         self.assertIn('waiting for RAM: needs 4.2 GB, 3.2 free', s['ram']['lines'][1])
-        self.assertIn('next: GameDemo race check, MapDemo shot', s['busy']['lines'][1])
+        self.assertIn('by: Claude Code · claude-opus-5-5 · high · fast', s['busy']['lines'][1])   # who started it
+        self.assertIn('next: GameDemo race check, MapDemo shot', s['busy']['lines'][2])
         # a job out on a pool worker brings the strip up with both lanes here free: where it went, what it is doing
         self.assertTrue(s['pool']['shown'] and s['pool']['printed'] and s['pool']['bright_px'] > 100)
         self.assertIn('AppDemo  → server1  1m12s · building there', s['pool']['lines'][0])   # in use: only the trip
         self.assertIn('why: auto: gradle job, server1 had the most room', s['pool']['lines'][1])
-        self.assertIn('why: cpu lane (rule 1: gradlew); kept here: bundleRelease', s['busy']['lines'][3])
+        self.assertIn('by: Codex · gpt-6.1-terra · medium · fast', s['busy']['lines'][4])
+        self.assertIn('why: cpu lane (rule 1: gradlew); kept here: bundleRelease', s['busy']['lines'][5])
         # all lanes: every lane, free ones too, each CPU slot, the trip with what it sent, and the idle worker
         a = s['all']['lines']
         self.assertTrue(s['all']['shown'])
@@ -868,8 +910,10 @@ class GateTests(unittest.TestCase):
         self.assertIn('free', a[0])
         self.assertIn('free', a[3])
         self.assertIn('POOL server2  ready · 6.1 of 7.6 GB free · lane 0/2 · asked 2m ago', a[7])
-        self.assertIn('CLOUD idle · 1,277 min left', a[9])   # GitHub Actions is one of the lanes
-        self.assertIn('CACHE server2  asleep · 860.0 MB of 5.0 GB · 1,204 entries · 89% hits (312 of 352)', a[8])   # the build cache too
+        self.assertIn('POOL laptop  on, but its SSH server is off', a[8])   # one that didn't answer: why, and "connect"
+        self.assertTrue(a[8].rstrip().endswith('connect  test'), a[8])
+        self.assertIn('CLOUD idle · 1,277 min left', a[10])   # GitHub Actions is one of the lanes
+        self.assertIn('CACHE server2  asleep · 860.0 MB of 5.0 GB · 1,204 entries · 89% hits (312 of 352)', a[9])   # the build cache too
         for k in ('busy', 'ram'):
             self.assertGreater(s[k]['graph_px'], 40)   # the CPU/GPU/RAM lines are drawn
         self.assertEqual(s['no-graphs']['graph_px'], 0)   # and gone when the graphs are switched off
@@ -2734,6 +2778,184 @@ while True:
 '''
 
 
+MOVED = r'''
+import os, sys
+there = 'HEAVYGATE_FROM' in os.environ
+if there and 'needs-this-pc' in sys.argv:
+    sys.exit(3)   # a worker that lacks something
+os.makedirs('out', exist_ok=True)
+open(os.path.join('out', 'where.txt'), 'w').write('worker' if there else 'here')
+'''
+
+
+class MoveTests(unittest.TestCase):
+    '''A job that would wait here goes to a worker that can start it (heavymove.py).'''
+    setUpClass = PoolTests.__dict__['setUpClass']
+    write, heavy, runs, copy_on = PoolTests.write, PoolTests.heavy, PoolTests.runs, PoolTests.copy_on
+
+    def setUp(self):
+        PoolTests.setUp(self)
+        subprocess.run(['git', 'init', '-q', self.proj], check=True, capture_output=True)
+        self.write('moved.py', MOVED)
+        # this PC is always short of RAM: it wants far more than any machine has
+        self.settings(pool_auto=True, pool_move_after_s=0, pool_move_every_s=0.5, reserve_mb=10_000_000)
+
+    def settings(self, **more):
+        path = os.path.join(self.state, 'settings.json')
+        with open(path) as f:
+            s = json.load(f)
+        s.update(more)
+        with open(path, 'w') as f:
+            json.dump(s, f)
+
+    def where(self):
+        with open(os.path.join(self.proj, 'out', 'where.txt')) as f:
+            return f.read()
+
+    def test_a_job_short_of_ram_here_moves_and_its_files_come_back(self):
+        r = self.heavy('cpu', '-n', 'moves', '--', sys.executable, 'moved.py', cwd=self.proj)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('moving it to w1', r.stderr)
+        self.assertIn('short of RAM', r.stderr)
+        self.assertEqual(self.where(), 'worker')
+        row = self.runs()[-1]
+        self.assertEqual((row['pool'], row['exit']), ('w1', 0))
+        self.assertIn('short of RAM', row['moved'])
+
+    def test_a_job_that_fails_there_runs_here_and_is_not_sent_again(self):
+        self.settings(reserve_mb=0, cpu_slots=1)
+        busy = subprocess.Popen([sys.executable, GATE, 'cpu', '--no-pool', '-n', 'busy', '--', sys.executable, '-c',
+                                 'import time; time.sleep(25)'], env=self.env, cwd=self.proj,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(busy.wait)
+        self.addCleanup(busy.kill)
+        deadline = time.time() + 15
+        while 'busy' not in self.heavy('status').stdout and time.time() < deadline:
+            time.sleep(0.3)
+        r = self.heavy('cpu', '-n', 'falls back', '--', sys.executable, 'moved.py', 'needs-this-pc', cwd=self.proj)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('the cpu lane here was busy: moving it to w1', r.stderr)
+        self.assertIn('it failed on w1 (exit 3); running it here', r.stderr)
+        self.assertEqual(self.where(), 'here')
+        self.assertEqual([x.get('pool') for x in self.runs() if x['name'] == 'falls back'], ['w1', None])
+        r = self.heavy('cpu', '-n', 'falls back', '--', sys.executable, 'moved.py', 'needs-this-pc', cwd=self.proj)
+        self.assertNotIn('moving it to', r.stderr)   # remembered
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_no_pool_and_auto_off_stay_here(self):
+        self.settings(reserve_mb=0)
+        for args in (('--no-pool',), ()):
+            if not args:
+                self.settings(pool_auto=False)
+            r = self.heavy('cpu', *args, '-n', 'stays', '--', sys.executable, 'moved.py', cwd=self.proj)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.where(), 'here')
+
+    def test_a_publish_folder_with_old_timestamps_comes_back_whole(self):
+        # dotnet publish copies the runtime's files with their original, old times; every one has to come back,
+        # also on a second run where the worker already has an identical folder from the first
+        self.write('makeout.py', '''
+import os, shutil
+shutil.rmtree('app-publish', ignore_errors=True)
+os.makedirs('app-publish')
+for n in ('runtime.so', 'library.dll'):
+    shutil.copy2(os.path.join('vendor', n), os.path.join('app-publish', n))   # keeps the old time
+open(os.path.join('app-publish', 'app.dll'), 'w').write('built now')
+''')
+        for n in ('runtime.so', 'library.dll'):
+            self.write('vendor/' + n, 'from a package ' + n)
+            os.utime(os.path.join(self.proj, 'vendor', n), (time.time() - 86400 * 30,) * 2)
+        out = os.path.join(self.proj, 'app-publish')
+        for run in ('first', 'second'):
+            shutil.rmtree(out, ignore_errors=True)
+            r = self.heavy('cpu', '-n', 'publish like ' + run, '--', sys.executable, 'makeout.py', cwd=self.proj)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('moving it to w1', r.stderr)
+            self.assertEqual(sorted(os.listdir(out)), ['app.dll', 'library.dll', 'runtime.so'], run + r.stderr)
+
+    def test_an_app_package_made_by_a_moved_script_is_not_kept(self):
+        # it would carry the worker's signing key: the job is run here instead
+        self.write('pack.py', '''
+import os
+there = 'HEAVYGATE_FROM' in os.environ
+os.makedirs('out', exist_ok=True)
+open(os.path.join('out', 'app.apk'), 'w').write('worker' if there else 'here')
+''')
+        self.settings(reserve_mb=0, cpu_slots=1)   # moved because the lane is taken: running it here afterwards ends
+        busy = subprocess.Popen([sys.executable, GATE, 'cpu', '--no-pool', '-n', 'busy', '--', sys.executable, '-c',
+                                 'import time; time.sleep(20)'], env=self.env, cwd=self.proj,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(busy.wait)
+        self.addCleanup(busy.kill)
+        deadline = time.time() + 15
+        while 'busy' not in self.heavy('status').stdout and time.time() < deadline:
+            time.sleep(0.3)
+        r = self.heavy('cpu', '-n', 'pack', '--', sys.executable, 'pack.py', cwd=self.proj)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('signed with', r.stderr)
+        self.assertIn('running it here', r.stderr)
+        with open(os.path.join(self.proj, 'out', 'app.apk')) as f:
+            self.assertEqual(f.read(), 'here')
+
+    def test_a_project_reached_through_a_link_still_moves(self):
+        # the same folder under another spelling (a junction here; a short Windows name does the same)
+        link = os.path.join(self.tmp, 'by-another-name')
+        if WIN:
+            subprocess.run(['cmd', '/c', 'mklink', '/J', link, self.proj], check=True, capture_output=True)
+        else:
+            os.symlink(self.proj, link)
+        self.addCleanup(lambda: os.path.lexists(link) and (os.rmdir(link) if WIN else os.remove(link)))
+        r = self.heavy('cpu', '-n', 'linked', '--', sys.executable, os.path.join(link, 'moved.py'), cwd=link)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn('running it here', r.stderr)
+        self.assertEqual(self.where(), 'worker', r.stderr)
+
+    def test_one_job_of_a_project_per_worker(self):
+        hp = self.hp
+        first = hp.claim(self.state, 'w1', 'proj-1')
+        self.assertTrue(first)
+        self.assertTrue(hp.claimed(self.state, 'w1', 'proj-1'))
+        self.assertIsNone(hp.claim(self.state, 'w1', 'proj-1'))
+        self.assertTrue(hp.claim(self.state, 'w2', 'proj-1'))
+        with open(first, 'w') as f:
+            f.write('999999999')   # its heavy is gone
+        self.assertFalse(hp.claimed(self.state, 'w1', 'proj-1'))
+        self.assertTrue(hp.claim(self.state, 'w1', 'proj-1'))
+
+    def test_what_may_move(self):
+        import heavymove
+        s = dict(heavymove.heavypool.DEFAULTS, expect_mb={'cpu': 1, 'gpu': 1})
+
+        def why(*command):
+            try:
+                heavymove.spec(list(command), self.proj, 'cpu', s)
+            except heavymove.Stay as e:
+                return str(e)
+            return ''
+        self.assertEqual(why('python', 'moved.py'), '')
+        self.assertIn('shell operators', why('python', 'moved.py', '&&', 'echo'))
+        self.assertIn('outside the project', why('python', 'moved.py', '../elsewhere/x.txt'))
+        self.assertIn('outside the project', why('python', 'moved.py', os.path.join(self.tmp, 'x.txt')))
+        self.assertIn('pool_move_skip', why('python', 'tools/publish.py'))
+        self.assertIn('pool_auto_skip', why('gradlew', 'installDebug'))
+        self.assertIn('not a program', why('ffmpeg', '-i', 'a.mp4'))
+        plain = os.path.join(self.tmp, 'plain')
+        os.makedirs(plain)
+        with self.assertRaises(heavymove.Stay):
+            heavymove.spec(['python', 'x.py'], plain, 'cpu', s)
+
+    def test_a_file_edited_here_since_it_was_sent_is_kept(self):
+        hp = self.hp
+        self.write('notes.txt', 'as sent')
+        sent = hp.manifest(self.proj, ['notes.txt'])
+        self.assertFalse(hp.edited_here(self.proj, 'notes.txt', sent))
+        self.write('notes.txt', 'edited here while the job ran')
+        self.assertTrue(hp.edited_here(self.proj, 'notes.txt', sent))
+        self.assertFalse(hp.edited_here(self.proj, 'new.txt', sent))
+        self.write('data.db', 'never sent')
+        self.assertTrue(hp.edited_here(self.proj, 'data.db', sent))
+
+
 class CacheTests(unittest.TestCase):
     """The shared build cache (heavycache.py): its server on a free port here, spoken to as Gradle does."""
 
@@ -3017,6 +3239,189 @@ class AppsTests(unittest.TestCase):
         closes = [run for r in rows for run in r if len(run) == 3 and run[2].startswith(tray.CLOSE_APP)]
         self.assertEqual([c[2] for c in closes], [tray.CLOSE_APP + n for n in ('Spotify', 'chrome', 'a', 'b')])
         self.assertTrue(any('Spotify' in r[0][0] and '1.2 GB' in r[0][0] for r in rows))
+
+    def test_an_unreachable_worker_gets_a_connect_link(self):
+        tray = importlib.util.module_from_spec(importlib.util.spec_from_loader(
+            'tray_connect', importlib.machinery.SourceFileLoader('tray_connect', os.path.join(HERE, 'heavytray.pyw'))))
+        tray.__spec__.loader.exec_module(tray)
+        ok = {'ok': True, 'checked_ts': time.time(), 'mem_free_mb': 6000, 'mem_total_mb': 8000,
+              'cpu': {'running': 0, 'slots': 1}}
+        workers = {'box': {'info': ok}, 'laptop': {'info': {'ok': False, 'why': 'unreachable: timed out',
+                                                            'checked_ts': time.time()}}, 'new': {}}
+        st = {'lanes': [], 'free_mb': 4096, 'low_ram': False, 'disk': {'floor_gb': 15}, 'view': 'all',
+              'pool': {'workers': workers}, 'settings': {'pool_reserve_mb': 2048}}
+        links = [run[2] for r in tray.strip_lines(st) for run in r if len(run) == 3 and run[2].startswith(tray.CONNECT)]
+        self.assertEqual(links, [tray.CONNECT + 'laptop', tray.CONNECT + 'new'])   # never on one that answered
+        self.assertEqual([n for _, n in tray.connect_items(st)], ['laptop', 'new'])
+        st['connecting'] = {'laptop'}   # while it is being asked: no link, a greyed menu line
+        rows = tray.strip_lines(st)
+        self.assertTrue(any(('  connecting…', 'wait') in r for r in rows))
+        self.assertNotIn(tray.CONNECT + 'laptop', [run[2] for r in rows for run in r if len(run) == 3])
+        self.assertEqual(tray.connect_items(st)[0], ('Connecting to laptop…', None))
+        # ssh's own failure, in plain words: the reason shown on the row and the menu item
+        hint = sys.modules.get('heavypool') or importlib.import_module('heavypool')
+        refused = 'ssh: connect to host 192.0.2.5 port 22: Connection refused'
+        self.assertIn('SSH server is off', hint.reach_hint(refused))
+        self.assertIn('off, asleep', hint.reach_hint('ssh: connect to host x port 22: Connection timed out'))
+        self.assertEqual(hint.reach_hint('Permission denied (publickey).'), 'it refused the key')
+        self.assertEqual(hint.reach_hint('something else'), '')
+        workers['laptop']['info']['hint'] = hint.reach_hint(refused)
+        st['connecting'] = set()
+        self.assertTrue(any('SSH server is off' in run[0] for r in tray.strip_lines(st) for run in r))
+        self.assertIn('SSH server is off', tray.connect_items(st)[0][0])
+        # the click: asks only that worker, on a thread, and says connecting… until it has the answer
+        asked, gate = [], threading.Event()
+
+        def check(home, s, names=None):
+            asked.append(names)
+            gate.wait(10)
+            return {n: {'ok': True} for n in names}
+        import types
+        app = types.SimpleNamespace(connecting=set(), state=None, pool_asked=0.0)
+        old, tray.hpool.check = tray.hpool.check, check
+        try:
+            tray.App.connect_worker(app, 'laptop')
+            tray.App.connect_worker(app, 'laptop')   # a second click while it is asking does nothing more
+            self.assertEqual(app.connecting, {'laptop'})
+            self.assertGreater(app.pool_asked, 0)   # the regular asking waits its turn
+            gate.set()
+            for _ in range(100):
+                if not app.connecting:
+                    break
+                time.sleep(0.05)
+            self.assertEqual((app.connecting, asked), (set(), [['laptop']]))
+        finally:
+            tray.hpool.check = old
+
+    def test_a_zeroed_pool_file_falls_back_to_the_last_good_copy(self):
+        hp = importlib.import_module('heavypool')
+        home = tempfile.mkdtemp(prefix='heavygate-pool-')
+        self.addCleanup(shutil.rmtree, home, True)
+        hp.add(home, 'box', 'me@192.0.2.9')
+        self.assertTrue(os.path.exists(hp.pool_path(home) + '.bak'))
+        with open(hp.pool_path(home), 'wb') as f:   # what the 11-25 crash left: the file's size in zero bytes
+            f.write(b'\0' * 3456)
+        self.assertEqual(list(hp.load(home)['workers']), ['box'])
+        os.remove(hp.pool_path(home) + '.bak')
+        self.assertEqual(hp.load(home)['workers'], {})   # nothing to fall back on: an empty pool, not a crash
+        self.assertEqual([f for f in os.listdir(home) if f.endswith('.tmp')], [])
+
+    def test_connection_test_names_the_first_failure_and_skips_what_needs_it(self):
+        dg = importlib.import_module('heavydiag')
+        hp = importlib.import_module('heavypool')
+        s = {'pool_ssh_timeout_s': 2, 'pool_reserve_mb': 2048}
+        said = []
+        old = hp.ssh_exe
+        hp.ssh_exe = lambda: ['ssh-that-does-not-exist']   # ssh -G can't run: the host is taken as written
+        try:
+            refused = socket_port_closed()
+            steps = dg.test_worker('box', {'host': 'me@127.0.0.1', 'port': refused}, s, '9.9.9', say=said.append)
+        finally:
+            hp.ssh_exe = old
+        self.assertEqual([x['step'] for x in steps], dg.WORKER_STEPS)
+        self.assertEqual(said, steps)   # each step reported as it finished
+        by = {x['step']: x for x in steps}
+        self.assertEqual(by['Name lookup']['status'], 'ok')
+        self.assertEqual(by['SSH port']['status'], 'fail')
+        self.assertIn('Start-Service sshd', by['SSH port']['fix'])
+        self.assertEqual({by[n]['status'] for n in dg.WORKER_STEPS[3:]}, {'skip'})
+        status, line = dg.verdict(steps)
+        self.assertEqual(status, 'fail')
+        self.assertTrue(line.startswith('SSH port:'))
+        self.assertIn('FAIL  SSH port', dg.report('box', steps))
+        # ssh's words turned into a fix
+        w = {'host': 'me@pc', 'key': r'C:\k'}
+        self.assertIn('ssh-keygen -R', dg.login_fix('WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!', w, 'pc')[1])
+        self.assertIn('first contact', dg.login_fix('Host key verification failed.', w, 'pc')[0])
+        self.assertIn('administrators_authorized_keys', dg.login_fix('Permission denied (publickey).', w, 'pc')[1])
+        self.assertIn('other accounts', dg.login_fix('UNPROTECTED PRIVATE KEY FILE!', w, 'pc')[0])
+
+    def test_a_job_names_the_agent_model_effort_and_speed(self):
+        ha = importlib.import_module('heavyagent')
+        tmp = tempfile.mkdtemp(prefix='heavygate-agent-')
+        self.addCleanup(shutil.rmtree, tmp, True)
+        # Claude Code: its shell's environment, then its session file for the model and speed
+        os.makedirs(os.path.join(tmp, 'claude', 'projects', 'p'))
+        with open(os.path.join(tmp, 'claude', 'projects', 'p', 'abc-1.jsonl'), 'w') as f:
+            f.write('{"message":{"model":"claude-old-1","usage":{"speed":"standard"}}}\n'
+                    '{"message":{"model":"claude-new-2","usage":{"speed":"fast"}}}\n')
+        env = {'CLAUDECODE': '1', 'CLAUDE_EFFORT': 'high', 'CLAUDE_CODE_SESSION_ID': 'abc-1',
+               'CLAUDE_CONFIG_DIR': os.path.join(tmp, 'claude')}
+        by = ha.who(env=env, ancestors=['bash', 'claude'])
+        self.assertEqual((by['agent'], by['model'], by['effort'], by['speed']),
+                         ('Claude Code', 'claude-new-2', 'high', 'fast'))   # the last answer counts
+        self.assertEqual(ha.label(by, long=True), 'Claude Code · claude-new-2 · high · fast')
+        self.assertEqual(ha.label(by), 'Claude · new-2 · high · fast')
+        # Codex: found from a process above the job; the newest session working in this folder, else config.toml
+        ch = os.path.join(tmp, 'codex')
+        os.makedirs(os.path.join(ch, 'sessions', '2026', '11', '26'))
+        with open(os.path.join(ch, 'config.toml'), 'w') as f:
+            f.write('model = "cfg-model"\nmodel_reasoning_effort = "low"\nservice_tier = "priority"\n[profiles.x]\n'
+                    'model = "no"\n')
+        proj = os.path.join(tmp, 'proj')
+        os.makedirs(proj)
+        cwd_json = json.dumps(tmp)[1:-1]
+        with open(os.path.join(ch, 'sessions', '2026', '11', '26', 'rollout-1.jsonl'), 'w') as f:
+            f.write('{"type":"turn_context","payload":{"cwd":"%s","model":"sess-model","effort":"xhigh"}}\n' % cwd_json)
+        by = ha.who(env={'CODEX_HOME': ch}, ancestors=['cmd', 'codex-command-runner', 'codex'], cwd=proj)
+        self.assertEqual((by['agent'], by['model'], by['effort'], by['speed']), ('Codex', 'sess-model', 'xhigh', 'priority'))
+        self.assertEqual(ha.label(by), 'Codex · sess-model · xhigh · fast')   # priority is Codex's fast tier
+        elsewhere = os.path.join(os.path.dirname(tmp), 'not-under-it')
+        by = ha.who(env={'CODEX_HOME': ch}, ancestors=['codex'], cwd=elsewhere)
+        self.assertEqual((by['model'], by['how']), ('cfg-model', 'config.toml'))   # that session is in another folder
+        # CODEX_HOME alone is no proof: it can be set for every program on the PC
+        self.assertIsNone(ha.who(env={'CODEX_HOME': ch}, ancestors=['explorer', 'cmd']))
+        self.assertEqual(ha.who(env={'GEMINI_CLI': '1'}, ancestors=[])['agent'], 'Gemini')
+        # Codex started from a Claude Code shell inherits its environment: the closest agent process wins
+        by = ha.who(env=dict(env, CODEX_HOME=ch), ancestors=['pwsh', 'codex', 'bash', 'claude'], cwd=proj)
+        self.assertEqual(by['agent'], 'Codex')
+        self.assertEqual(ha.label(None), '')
+
+    def test_builds_are_totalled_per_agent_and_model(self):
+        hg = importlib.import_module('heavygate')
+        cx = {'agent': 'Codex', 'model': 'gpt-x', 'effort': 'medium', 'speed': 'priority'}
+        cl = {'agent': 'Claude Code', 'model': 'claude-y', 'effort': 'high', 'speed': 'standard'}
+        rows = [{'lane': 'cpu', 'started': '2026-11-20T10:00:00', 'ran_s': 60, 'exit': 0, 'by': cx, 'lane_wait_s': 5,
+                 'ram_wait_s': 5, 'job_peak_mb': 2048},
+                {'lane': 'cpu', 'started': '2026-11-21T10:00:00', 'ran_s': 120, 'exit': 1, 'by': cx, 'pool': 'laptop',
+                 'waited_s': 30, 'job_peak_mb': 4096},
+                {'lane': 'gpu', 'started': '2026-11-21T11:00:00', 'ran_s': 30, 'exit': 0, 'by': cl},
+                {'lane': 'cpu', 'started': '2026-11-21T12:00:00', 'ran_s': 999, 'exit': 0},          # by hand
+                {'lane': 'cloud', 'started': '2026-11-21T12:00:00', 'ran_s': 500, 'exit': 0},        # GitHub: left out
+                {'lane': 'cpu', 'started': '2026-11-01T12:00:00', 'ran_s': 5, 'exit': 0, 'by': cl}]  # too old
+        g = hg.agent_totals(rows, since='2026-11-10T00:00:00')
+        self.assertEqual([x['who'] for x in g], ['Codex · gpt-x', 'Claude Code · claude-y', hg.NO_AGENT])
+        self.assertEqual((g[0]['builds'], g[0]['ran_s'], g[0]['failed'], g[0]['waited_s'], g[0]['peak_mb']),
+                         (2, 180.0, 1, 40.0, 4096))
+        self.assertEqual(g[0]['machines'], {'here': 1, 'laptop': 1})
+        self.assertEqual((g[0]['efforts'], g[0]['speeds']), ({'medium': 2}, {'priority': 2}))
+        self.assertEqual(g[2]['builds'], 1)   # "no agent" comes last even with the most time
+        lines = hg.agent_lines(g, 7)
+        self.assertIn('Codex · gpt-x', lines[1])
+        self.assertIn('laptop 1', lines[1])
+        self.assertEqual(hg.agent_lines([], 7), ['no builds in the last 7 days'])
+        tray = importlib.util.module_from_spec(importlib.util.spec_from_loader(
+            'tray_agents', importlib.machinery.SourceFileLoader('tray_agents', os.path.join(HERE, 'heavytray.pyw'))))
+        tray.__spec__.loader.exec_module(tray)
+        self.assertEqual(tray.agent_menu_lines(g)[0],
+                         'Codex · gpt-x:  2 builds, 3m00s, 1 failed, peak 4.0 GB, 1 on other machines')
+
+    def test_tray_offers_the_connection_test(self):
+        tray = importlib.util.module_from_spec(importlib.util.spec_from_loader(
+            'tray_test', importlib.machinery.SourceFileLoader('tray_test', os.path.join(HERE, 'heavytray.pyw'))))
+        tray.__spec__.loader.exec_module(tray)
+        ok = {'ok': True, 'checked_ts': time.time(), 'mem_free_mb': 6000, 'mem_total_mb': 8000,
+              'cpu': {'running': 0, 'slots': 1}}
+        workers = {'box': {'info': ok}, 'laptop': {'info': {'ok': False, 'why': 'unreachable', 'checked_ts': time.time()}}}
+        st = {'lanes': [], 'free_mb': 4096, 'low_ram': False, 'disk': {'floor_gb': 15}, 'view': 'all',
+              'pool': {'workers': workers}, 'settings': {'pool_reserve_mb': 2048},
+              'cache': {'host': 'box', 'here': 'on', 'relay': False, 'stats': None}}
+        links = [run[2] for r in tray.strip_lines(st) for run in r if len(run) == 3 and run[2].startswith(tray.TEST)]
+        self.assertEqual(sorted(links), [tray.TEST + 'cache', tray.TEST + 'laptop'])   # only what is down
+        self.assertEqual(tray.test_items(st), [('box', 'box'), ('laptop  (did not answer)', 'laptop'),
+                                               ('Build cache on box  (link down)', 'cache')])
+        st['cache']['relay'] = True
+        self.assertNotIn(tray.TEST + 'cache', [run[2] for r in tray.strip_lines(st) for run in r if len(run) == 3])
 
     @unittest.skipUnless(WIN, 'closing apps by window is Windows')
     def test_an_app_you_tick_is_closed(self):
