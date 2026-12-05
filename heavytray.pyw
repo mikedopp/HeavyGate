@@ -14,6 +14,10 @@ lanes are next idle; it also steps back on its own while a full-screen app is in
 "Open live view" in the tray menu. Right-click the strip or click the tray icon for that menu: live view, strip on/off,
 on top, graphs, opacity.
 
+Each job has a small gate of dots and a rail under it (time used against its usual time, free RAM against what it
+needs), and dots move across that job's rows for a second when it starts, waits, moves, passes or fails (heavyfx).
+Nothing moves with Windows animations or transparency effects off.
+
 The tray icon stays as the handle: its left half is the GPU lane and its right half the CPU lane (grey free, green
 running, amber waiting for RAM, white dot = queued, red background = RAM nearly gone). Hover it for a summary;
 click (either button) for every job and the commands, including "Open live view".
@@ -33,6 +37,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 import traceback
 import zlib
 from ctypes import wintypes
@@ -45,6 +50,7 @@ import heavycloud as hc  # noqa: E402
 import heavypool as hpool  # noqa: E402
 import heavycache as hcache  # noqa: E402
 import heavyagent as hagent  # noqa: E402
+import heavyfx as hfx  # noqa: E402
 
 GATE = os.path.join(HERE, 'heavygate.py')
 POLL_MS = 3000
@@ -384,12 +390,28 @@ def why_row(why):
     return [[('      why: ', 'dim'), (short(why, 96), 'dim')]] if why else []
 
 
-def pool_rows(st, full=False):
+def add_mark(marks, at, key, state, job):
+    """Note that row `at` of the strip is a job's own row, so it gets a gate and (unless free) a rail."""
+    if marks is not None:
+        marks[at] = {'key': key, 'state': state, 'frac': hfx.fraction(state, job)}
+
+
+def done_rows(d):
+    """The row for a job that has just finished, kept for a few seconds."""
+    j, ok = d['job'], d['how'] == 'pass'
+    where = [('  → ', 'dim'), (d['pool'], 'name')] if d['pool'] else []
+    return [[(('POOL' if d['pool'] else d['lane'].upper()) + ' ', 'dim'), ('✓ ' if ok else '✗ ', 'run' if ok else 'stop'),
+             (short(j.get('name', '?'), 34), 'name')] + where
+            + [(f"  {'passed in' if ok else 'failed at'} {hg.fmt_secs(j['for_s'])}", 'run' if ok else 'stop')]]
+
+
+def pool_rows(st, full=False, marks=None, at=0):
     """Strip rows for each job out on a worker: where it went, what it is doing there and why. full adds what was sent
-    and the RAM cap there."""
+    and the RAM cap there. marks, when given, gets each job's row number, counted from `at`."""
     rows = []
     for r in trips(st):
         took = hg.fmt_secs(r['for_s'])
+        add_mark(marks, at + len(rows), hfx.trip_key(r), 'move', r)
         rows.append([('POOL ', 'dim'), ('► ', 'run'), (short(r['name'], 26), 'name'), ('  → ', 'dim'),
                      (r['pool'], 'name'), (f'  {took}', 'dim'), (f" · {r.get('doing', 'running')}", 'dim')])
         if full:
@@ -640,14 +662,17 @@ def job_rows(lane, j, q):
     return rows
 
 
-def strip_lines(st, biggest=None):
+def strip_lines(st, biggest=None, marks=None):
     """The strip's rows as [(text, tag)] runs. Tags are colours: name, dim, run, wait, stop.
+    marks, when given, is filled with {row number: key, state, rail fraction} for the rows that get a lane gate.
+    st['done'] holds jobs that finished moments ago (heavyfx.Watch): they keep a row while it lasts.
     st['view'] 'use' (the default): only what is in use, each job with why it runs where it does; [] when nothing is
     running, waiting or queued (the strip hides) and no shutdown is counting down.
     'all': every lane, busy or free: GPU, each CPU slot, each pool worker and GitHub; it shows even when all is idle."""
     p = st.get('power')
     full = st.get('view') == 'all'
-    if not full and not busy(st):   # GitHub runs alone bring the strip up only when the user chose that (cloud_strip)
+    done = list(st.get('done') or [])
+    if not full and not busy(st) and not done:   # GitHub runs alone bring the strip up only when the user chose that (cloud_strip)
         return (cloud_rows(st.get('cloud'), alone=True) if st.get('cloud_alone') else []) + (
             power_rows(p) if p and p['phase'] != 'armed' else [])
     rows = []
@@ -657,16 +682,28 @@ def strip_lines(st, biggest=None):
         if L['lane'] == 'cpu':
             cpu_rows += 1
         if j:
+            add_mark(marks, len(rows), hfx.lane_key(L['lane'], j), hfx.job_state(j), j)
             rows += job_rows(lane, j, q)
         elif q:
             rows.append([(f'{lane}   ', 'dim'), ('starting', 'dim')])
             rows.append([('      next: ', 'dim'), (', '.join(short(x['name'], 24) for x in q[:2]), 'dim')])
-        elif full:
-            rows.append([(f'{lane}   ', 'dim'), ('free', 'dim')])
+        else:
+            ended = next((d for d in done if not d['pool'] and d['lane'] == L['lane']), None)
+            if ended:   # how the job that just left this lane ended
+                done.remove(ended)
+                add_mark(marks, len(rows), ended['key'], ended['how'], ended['job'])
+                rows += done_rows(ended)
+            elif full:
+                add_mark(marks, len(rows), ('free', len(rows)), 'free', {})
+                rows.append([(f'{lane}   ', 'dim'), ('free', 'dim')])
     if full:
         for _ in range(cpu_rows, int(st.get('cpu_slots') or 1)):   # the cpu lane's other slots, free
+            add_mark(marks, len(rows), ('free', len(rows)), 'free', {})
             rows.append([('CPU   ', 'dim'), ('free', 'dim')])
-    rows += pool_rows(st, full)
+    rows += pool_rows(st, full, marks, len(rows))
+    for d in done:   # on a worker, or its lane already has the next job
+        add_mark(marks, len(rows), d['key'], d['how'], d['job'])
+        rows += done_rows(d)
     if full:
         pool = st.get('pool') or {}
         out = {r['pool'] for r in trips(st)}
@@ -877,6 +914,12 @@ class Strip:
         self.text.grid(row=0, column=0, sticky='nw')
         for tag in ('name', 'dim', 'run', 'wait', 'stop'):
             self.text.tag_configure(tag, foreground=STRIP[tag])
+        font = tkfont.Font(root=self.win, font=STRIP['font'])
+        self.char_w, self.fx = max(1, font.measure('0')), hfx.Metrics(font.metrics('linespace'))
+        self.text.tag_configure('indent', lmargin1=self.fx.gate_w)   # rows without a gate line up with those with one
+        self.images, self.look = {}, None   # gate and rail pictures; what the rows' pictures show now
+        self.lines, self.marks, self.rail_w = {}, {}, 0   # job key -> its text line; its mark; the rails' width
+        self.anims, self.anim_id, self.anim_failed, self.frames_drawn = {}, None, False, 0
         self.text.tag_configure('link', underline=True)   # a GitHub run: a click opens it in the browser
         self.text.tag_bind('link', '<Enter>', lambda e: self.text.configure(cursor='hand2'))
         self.text.tag_bind('link', '<Leave>', lambda e: self.text.configure(cursor='arrow'))
@@ -988,6 +1031,7 @@ class Strip:
 
     def send_behind(self):
         self.behind = True
+        self.stop_anims()
         self.apply_z(force=True)
 
     def bring_front(self):
@@ -1035,6 +1079,7 @@ class Strip:
     def hide(self):
         if self.shown:
             self.shown = False
+            self.stop_anims()
             self.fade_to(0.0, FADE_OUT_MS, then=self.withdraw)
 
     def withdraw(self):
@@ -1050,7 +1095,8 @@ class Strip:
         self.counting = bool(p and p['phase'] in ('idle', 'countdown'))   # a shutdown on its way always shows
         full = st.get('view') == 'all'   # asked for: shows whatever "pop up while jobs run" says
         self.view_btn.configure(text='in use only' if full else 'all lanes')
-        rows = strip_lines(st, biggest) if ((enabled or full) and not self.dismissed) or self.counting else []
+        marks = {}
+        rows = strip_lines(st, biggest, marks) if ((enabled or full) and not self.dismissed) or self.counting else []
         if not rows:
             self.hide()
             self.rows = rows
@@ -1061,23 +1107,42 @@ class Strip:
         border = STRIP['border_low'] if st['low_ram'] or stalled or (p and p['phase'] == 'countdown') else STRIP['border_wait'] if any(
             L['job'] and L['job']['state'] != 'running' for L in st['lanes']) else STRIP['border']
         self.frame.configure(bg=border)
-        if rows != self.rows:
-            self.rows = rows
+        cols = max(sum(len(x[0]) for x in r) for r in rows)
+        rail_w = max(240, cols * self.char_w)
+        look = tuple((i, m['state'], hfx.rail_step(rail_w, m['frac'], self.fx)) for i, m in sorted(marks.items()))
+        self.marks = {m['key']: m for m in marks.values()}
+        if rows != self.rows or look != self.look or rail_w != self.rail_w:
+            self.rows, self.look, self.rail_w, self.lines = rows, look, rail_w, {}
             t = self.text
             t.configure(state='normal')
             t.delete('1.0', 'end')
+            if len(self.images) > 60:
+                self.images = {}
             self.urls = {}
+            line, rails = 1, 0
             for i, row in enumerate(rows):
+                mark = marks.get(i)
+                indent = ('indent',) if marks and not mark else ()
+                if mark:
+                    self.lines[mark['key']] = line
+                    t.image_create('end', image=self.gate_image(mark['state']), align='top')
                 for text, tag, *url in row:
                     if url and url[0]:
                         key = f'url{len(self.urls)}'
                         self.urls[key] = url[0]
-                        t.insert('end', text, (tag, 'link', key))
+                        t.insert('end', text, (tag, 'link', key) + indent)
                     else:
-                        t.insert('end', text, tag)
+                        t.insert('end', text, (tag,) + indent)
+                if mark and mark['state'] != 'free':   # the rail, on a line of its own under the job
+                    t.insert('end', '\n')
+                    t.image_create('end', image=self.rail_image(mark, rail_w), align='top')
+                    line += 1
+                    rails += 1
+                line += 1
                 if i < len(rows) - 1:
                     t.insert('end', '\n')
-            t.configure(state='disabled', height=len(rows), width=max(sum(len(x[0]) for x in r) for r in rows))
+            gutter = -(-self.fx.gate_w // self.char_w) if marks else 0
+            t.configure(state='disabled', height=len(rows) + rails, width=cols + gutter)
         if self.graphs_on:
             self.canvas.grid()
         else:
@@ -1093,6 +1158,103 @@ class Strip:
             self.apply_z(force=True)
             self.fade_to(self.target_alpha(), FADE_IN_MS)
         self.place()
+
+    def dots_image(self, w, h, dots, size):
+        """A see-through picture of square dots, for the text widget (their alpha is mixed with the strip's colour)."""
+        img = tk.PhotoImage(master=self.win, width=w, height=h)
+        under = tuple(int(STRIP['bg'][i:i + 2], 16) for i in (1, 3, 5))
+        for x, y, rgb, a in dots:
+            if x < w and y < h:
+                img.put(hfx.hexcolor(hfx.mix(rgb, under, a)), to=(x, y, min(x + size, w), min(y + size, h)))
+        return img
+
+    def gate_image(self, state):
+        """The gate's top half, on the job's own line, sitting on its bottom edge."""
+        key = ('gate', state)
+        if key not in self.images:
+            m = self.fx
+            low = m.line - 4 * m.gate_pitch
+            self.images[key] = self.dots_image(m.gate_w, m.line, [(x, y + low, c, a) for x, y, c, a in
+                                                                  hfx.gate_dots(state, m, 'top')], m.gate_dot)
+        return self.images[key]
+
+    def rail_image(self, mark, rail_w):
+        """The line under a job: the gate's bottom half, then the rail."""
+        m, state, frac = self.fx, mark['state'], mark['frac']
+        key = ('rail', state, hfx.rail_step(rail_w, frac, m), rail_w)
+        if key not in self.images:
+            img = self.dots_image(m.gate_w + rail_w, m.line, hfx.gate_dots(state, m, 'bottom'), m.gate_dot)
+            under = tuple(int(STRIP['bg'][i:i + 2], 16) for i in (1, 3, 5))
+            for x, y, rgb, a in hfx.rail_dots(rail_w, state, frac, m):
+                img.put(hfx.hexcolor(hfx.mix(rgb, under, a)),
+                        to=(m.gate_w + x, 1 + y, m.gate_w + x + m.dot, 1 + y + m.dot))
+            self.images[key] = img
+        return self.images[key]
+
+    # the moving dots ----------------------------------------------------------------------------------------------
+    def can_move(self):
+        return bool(self.shown and self.animate and not self.behind and not self.fullscreen and not solid_wanted())
+
+    def play(self, events):
+        """Start the moving dots for [(job key, kind)] whose rows are on the strip now."""
+        if not events or not self.can_move():
+            return
+        for key, kind in events:
+            if key not in self.lines:
+                continue
+            old = self.anims.pop(key, None)
+            if old:
+                old['overlay'].close()
+            try:
+                owner = u32.GetParent(self.hwnd) or self.hwnd
+                self.anims[key] = {'kind': kind, 't0': time.perf_counter(), 'overlay': hfx.Overlay(owner)}
+            except Exception as e:
+                self.anim_error(e)
+        if self.anims and self.anim_id is None:
+            self.step_anims()
+
+    def anim_frame(self, key, kind, p):
+        """(screen x, y, width, height, pixels) of one moving frame for a job's rows, or None when they are gone."""
+        if key not in self.lines:
+            return None
+        info = self.text.dlineinfo(f'{self.lines[key]}.0')
+        if not info:
+            return None
+        box = hfx.Box(self.fx, self.rail_w)
+        mark = self.marks.get(key) or {}
+        px = hfx.pixels(hfx.wash_dots(kind, p, box, mark.get('frac')), box.width, box.height, self.fx.dot,
+                        max(self.target_alpha(), 0.6))
+        return (self.text.winfo_rootx() + info[0], self.text.winfo_rooty() + info[1] - box.top, box.width, box.height,
+                px)
+
+    def step_anims(self):
+        self.anim_id = None
+        for key, a in list(self.anims.items()):
+            try:
+                p = (time.perf_counter() - a['t0']) * 1000 / hfx.DURATION_MS[a['kind']]
+                f = self.anim_frame(key, a['kind'], p) if p < 1 and self.shown else None
+                if f and a['overlay'].draw(*f):
+                    self.frames_drawn += 1
+                    continue
+            except Exception as e:   # the dots are decoration: they must never take the tray down
+                self.anim_error(e)
+            a['overlay'].close()
+            del self.anims[key]
+        if self.anims:
+            self.anim_id = self.win.after(hfx.FRAME_MS, self.step_anims)
+
+    def anim_error(self, e):
+        if not self.anim_failed:
+            self.anim_failed = True
+            log(f'lane gate animation failed: {e!r}')
+
+    def stop_anims(self):
+        if self.anim_id:
+            self.win.after_cancel(self.anim_id)
+            self.anim_id = None
+        for a in self.anims.values():
+            a['overlay'].close()
+        self.anims = {}
 
     def draw(self, hist):
         """Redraw the graphs, as wide as the text above them."""
@@ -1498,6 +1660,7 @@ class App:
         self.pool_asked = 0.0   # when the all-lanes view last asked the pool workers (in the background)
         self.relay, self.relay_tried = None, 0.0   # this PC's ssh link to the build cache (heavycache.Relay)
         self.meters = Meters()
+        self.changes = hfx.Watch()   # spots jobs starting, waiting, moving and finishing, for the lane gates
         self.state, self.biggest, self.ticks, self.closed, self.watch = None, None, 0, False, None
         self.power, self.idle_since = None, None
         self.bar, self.bar_icons = None, {}   # the taskbar readout starts in run(), never in the selftest
@@ -1587,7 +1750,13 @@ class App:
         if not self.sampling():   # while the graphs or the taskbar readout show, sample() reads every second instead
             self.meters.sample()
         if st:
-            if self.strip_on and busy(st):
+            try:
+                events = self.changes.step(st, hg.history)
+            except Exception as e:
+                events = []
+                log(f'watching the lanes for changes failed: {e!r}')
+            st['done'] = self.changes.done if self.strip.shown else []   # only a strip already up shows how it ended
+            if self.strip_on and (busy(st) or st['done']):
                 if self.biggest is None or self.ticks % 3 == 0:   # every process's memory: not on every tick
                     self.biggest = self.apps_by_memory()
             else:
@@ -1597,6 +1766,7 @@ class App:
             self.power_tick()
             st['power'] = self.power
             self.strip.show(st, self.biggest, self.strip_on, self.meters.hist)
+            self.strip.play(events)
         self.bar_push()
         self.ticks += 1
 
@@ -1859,6 +2029,7 @@ class App:
         if self.watch_open():
             self.watch.terminate()
         self.bar_stop()   # gives the taskbar buttons their width back
+        self.strip.stop_anims()
         if getattr(self, 'cloud_thread', None):
             self.cloud_thread.stop.set()
         if self.relay:
@@ -2065,12 +2236,38 @@ def selftest(out):
     report['power'] = p
     app.state = None
 
+    # lane gates: a job that has just passed keeps a row, and the dots move in their own window (off screen)
+    fx = {'solid': solid_wanted()}
+    s.animate, s.anchor = True, (-4000, -4000)
+    s.show(states['idle'])
+    pump(FADE_OUT_MS / 1000 + 0.3)
+    s.show(states['busy'], biggest, hist=hist)
+    pump(FADE_IN_MS / 1000 + 0.3)
+    fx['rows_with_gates'] = len(s.lines)
+    key = next(iter(s.lines))
+    s.play([(key, 'start')])
+    fx['playing'] = len(s.anims)
+    pump(hfx.DURATION_MS['start'] / 1000 + 0.5)
+    fx['frames'], fx['left_over'] = s.frames_drawn, len(s.anims)
+    s.play([(key, 'fail')])
+    pump(0.1)
+    s.hide()
+    fx['stopped_on_hide'] = not s.anims and s.anim_id is None
+    pump(FADE_OUT_MS / 1000 + 0.3)
+    fx['failed'] = s.anim_failed
+    ended = {'key': ('lane', 'cpu', 1, 'x'), 'lane': 'cpu', 'pool': None, 'how': 'pass',
+             'job': {'name': 'AppDemo build', 'for_s': 124}, 'until': time.time() + 60}
+    states['done'] = dict(states['idle'], done=[ended])
+    report['fx'] = fx
+    s.animate, s.anchor = False, s.saved_anchor()
+
     # the pictures, at the strip's usual spot
     for name, st in states.items():
         s.show(st, biggest, hist=hist)
         entry = {'lines': [''.join(x[0] for x in r) for r in strip_lines(st, biggest)], 'shown': s.shown,
                  'withdrawn': s.win.state() == 'withdrawn'}
         if s.shown:
+            entry['gates'] = [m['state'] for m in s.marks.values()]
             entry['printed'], entry['w'], entry['h'], entry['bright_px'], entry['graph_px'] = s.capture(
                 os.path.join(out, f'strip-{name}.png'))
         report['strip'][name] = entry
@@ -2136,6 +2333,9 @@ def selftest(out):
         'taskbar_choice'] and tb['strip_hidden_with_taskbar'] and tb['strip_back_with_strip'] and all(
         tb[th]['run_px'] > 20 and tb[th]['wait_px'] > 20 and tb[th]['value_px'] > 20 and tb[th]['label_px'] > 20
         and tb[th]['min_alpha'] >= 1 and tb[th]['hover_alpha'] > tb[th]['rest_alpha'] for th in ('dark', 'light'))
+    fx = report['fx']
+    ok = ok and fx['rows_with_gates'] == 2 and not fx['failed'] and not fx['left_over'] and fx['stopped_on_hide']
+    ok = ok and (fx['solid'] or (fx['playing'] == 1 and fx['frames'] > 5))   # no moving dots with transparency off
     pw = report['power']
     ok = ok and (pw['idle']['phase'] == 'idle' and abs(pw['idle']['secs'] - 15) < 0.5 and pw['busy_resets']
                  and pw['countdown']['phase'] == 'countdown' and pw['shown'] and pw['bright_px'] > 100

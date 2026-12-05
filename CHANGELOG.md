@@ -1,5 +1,23 @@
 # HeavyGate changelog
 
+## 1.41.0 (2026-12-03)
+
+- **Lane gates on the strip.** Each job row has a small gate of dots and a rail under it: time used against the job's
+  usual time (green), free RAM against what it needs (amber), red when stalled, dim blue dashes while it builds on a
+  pool worker. A job with no past runs has an unlit rail.
+- **Dots move when a job changes, and only on its rows:** it starts, waits for RAM, moves to a worker, passes or
+  fails. An ordinary refresh moves nothing. Off when Windows animations or transparency effects are off, and under
+  high contrast.
+- **A finished job keeps its row for a few seconds** ("passed in 2m04s", "failed at 48s") before a strip that is
+  already up lets it go. The result is the job's exit code from the run log; without one, nothing is claimed.
+- New module `heavyfx.py`. The moving dots are drawn in a click-through window above the strip that never takes focus.
+
+## 1.40.3 (2026-12-01)
+
+- **Fixed: arguments typed in PowerShell reached the job in two pieces.** PowerShell turns `-m:2` after a `--` into
+  `-m:` `2`, and `-PappVersion=0.4.0` into `-PappVersion=0` `.4.0`, so the first run of a build failed, here and on a
+  pool worker. When PowerShell started `heavy`, those are joined again, and a line names what was joined.
+
 ## 1.40.2 (2026-11-29)
 
 - **Fixed: a project reached by another spelling of its path never left this PC.** Run from a folder given by a short

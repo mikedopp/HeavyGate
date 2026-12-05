@@ -72,7 +72,7 @@ import heavymove  # noqa: E402
 import heavycache  # noqa: E402
 import heavyagent  # noqa: E402
 
-VERSION = '1.40.2'
+VERSION = '1.41.0'
 LANES = ('gpu', 'cpu')
 DEFAULT_HOME = os.path.join((os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')) if os.name == 'nt' else
                             (os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')), 'HeavyGate')
@@ -869,7 +869,7 @@ def job_view(r, queued=False):
         state, since = 'running', r['started_ts']
     else:
         state, since = 'waiting for RAM', r.get('lane_ts') or r.get('queued_ts')
-    j = {'name': r.get('name', '(starting)'), 'state': state, 'for_s': round(now - since) if since else None,
+    j = {'name': r.get('name', '(starting)'), 'queued': r.get('queued'), 'state': state, 'for_s': round(now - since) if since else None,
          'since_queued_s': round(now - r['queued_ts']) if r.get('queued_ts') else None, 'pid': r.get('pid'),
          'cwd': r.get('cwd', ''), 'command': r.get('command', ''), 'expect_mb': r.get('expect_mb'),
          'threads': r.get('threads'), 'why': r.get('why') or '', 'by': r.get('by')}
@@ -1902,6 +1902,58 @@ def win_join(args):
             q = '"' + a + '\\' * (len(a) - len(a.rstrip('\\'))) + '"'
         out.append(q)
     return ' '.join(out)
+
+
+# PowerShell cuts some unquoted arguments of any program in two before heavy is started
+PS_COLON = re.compile(r'-[A-Za-z_?][\w.-]*:$')                  # after a --:  -m:2 arrives as -m: 2
+PS_PROPERTY = re.compile(r'-[DP][A-Za-z_][\w-]*(=[^.]*)?$')     # always:  -PappVersion=0.4.0 as -PappVersion=0 .4.0
+
+
+def ps_rejoin(words):
+    """(words, joined): the words with those two kinds of cut put back together, and the arguments that were."""
+    out, joined, i = [], [], 0
+    while i < len(words):
+        word, rest = words[i], words[i + 1] if i + 1 < len(words) else ''
+        prop = PS_PROPERTY.match(word)
+        # without an = the second half has to carry one (-Dorg .gradle.jvmargs=x), so `-DFLAG .\src` stays two words
+        if rest and (PS_COLON.match(word)
+                     or prop and re.match(r'\.[\w$]' if prop.group(1) else r'\.[A-Za-z_][\w.-]*=', rest)):
+            joined.append(word + rest)
+            out.append(word + rest)
+            i += 2
+        else:
+            out.append(word)
+            i += 1
+    return out, joined
+
+
+def from_powershell(table=None):
+    """Did PowerShell itself parse our arguments: nothing between it and this process but cmd.exe (heavy.cmd) and
+    Python's own launcher? A program or script that starts heavy passes its words as they are."""
+    table = _proc_table() if table is None else table
+    pid = table.get(os.getpid(), (0,))[0]
+    venv = sys.prefix != sys.base_prefix   # a venv's python.exe starts the real one
+    for _ in range(4):
+        parent, name = table.get(pid, (0, ''))[:2]
+        if name in ('pwsh', 'powershell'):
+            return True
+        if venv and re.fullmatch(r'python[\d.]*w?', name):
+            venv = False
+        elif name not in ('cmd', 'py', 'pyw'):
+            return False
+        pid = parent
+    return False
+
+
+def mend_powershell(command):
+    """The command after -- as it was typed, when PowerShell cut an argument of it in two."""
+    if not WIN:
+        return command
+    words, joined = ps_rejoin(command)
+    if not joined or not from_powershell():
+        return command
+    print(f"[heavy] PowerShell had cut {', '.join(joined)} in two; joined again", file=sys.stderr, flush=True)
+    return words
 
 
 def local_script(line, cwd):
@@ -3855,6 +3907,9 @@ def dependencies():
         ('PowerShell', 'powershell.exe', 'Get-CimInstance Win32_Process: Java command lines to find Gradle/Kotlin daemons'),
         ('taskkill', 'taskkill.exe', 'stops idle daemons (heavy free) and a cancelled job\'s process tree'),
         ('Tray icon', TRAY, 'heavy tray; user32/shell32/gdi32 through ctypes (Shell_NotifyIconW); mutex Local\\HeavyGateTray'),
+        ('Lane gates', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'heavyfx.py'),
+         "the strip's gates, rails and moving dots; the dots are drawn in a click-through layered window over the strip "
+         '(user32 CreateWindowExW / UpdateLayeredWindow); off when Windows animations or transparency effects are off'),
         ('Taskbar readout', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'heavybar.py'),
          'GPU/CPU/RAM in the Windows 10 taskbar: a child window of Shell_TrayWnd / Shell_SecondaryTrayWnd that narrows '
          'ReBarWindow32 / WorkerW; "display": "taskbar" and "taskbar_every_screen" in tray.json'),
@@ -4169,6 +4224,8 @@ def main(argv=None):
     if '--' in argv:   # everything after the first -- is the command, untouched
         i = argv.index('--')
         argv, command = argv[:i], argv[i + 1:]
+        if argv[:1] in (['run'], ['why'], ['split']):   # the commands typed into a shell
+            command = mend_powershell(command)
     ap = argparse.ArgumentParser(prog='heavy', description=__doc__.split('\n\n')[0])
     ap.add_argument('--version', action='version', version=f'HeavyGate {VERSION}')
     sub = ap.add_subparsers(dest='cmd')

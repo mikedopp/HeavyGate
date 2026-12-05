@@ -111,7 +111,7 @@ def _desktop():
 
 
 CPUS = _cpus()
-SHARE = -(-3 * os.cpu_count() // 4)   # the cpu lane's default threads: 3/4 of the machine, as heavygate counts
+SHARE = min(12, os.cpu_count())   # the cpu lane's threads here: the tests set cpu_threads to 12
 DESKTOP = _desktop()
 desktop_only = unittest.skipUnless(DESKTOP, 'needs a visible desktop: windows and the tray (not over ssh)')
 os.environ.pop('HEAVYGATE_HELD', None)   # run inside a lane (a heavy split piece): the tests start their own lanes
@@ -916,6 +916,20 @@ class GateTests(unittest.TestCase):
         self.assertIn('CACHE server2  asleep · 860.0 MB of 5.0 GB · 1,204 entries · 89% hits (312 of 352)', a[9])   # the build cache too
         for k in ('busy', 'ram'):
             self.assertGreater(s[k]['graph_px'], 40)   # the CPU/GPU/RAM lines are drawn
+        # lane gates: one per job row, the dots move and clear up after themselves, a finished job keeps its row
+        self.assertEqual(s['busy']['gates'], ['run', 'run'])
+        self.assertEqual(s['ram']['gates'], ['wait', 'wait'])
+        self.assertEqual(s['stalled']['gates'], ['stall'])
+        self.assertEqual(s['pool']['gates'], ['move'])
+        self.assertEqual(s['all']['gates'], ['free', 'run', 'free', 'move'])
+        self.assertTrue(s['done']['shown'])
+        self.assertIn('CPU ✓ AppDemo build  passed in 2m04s', s['done']['lines'][0])
+        fx = r['fx']
+        self.assertEqual(fx['rows_with_gates'], 2)
+        self.assertFalse(fx['failed'])
+        self.assertTrue(fx['left_over'] == 0 and fx['stopped_on_hide'])
+        if not fx['solid']:
+            self.assertGreater(fx['frames'], 5)
         self.assertEqual(s['no-graphs']['graph_px'], 0)   # and gone when the graphs are switched off
         self.assertLess(s['no-graphs']['h'], s['busy']['h'])
         f = r['fade']
@@ -1029,7 +1043,7 @@ class GateTests(unittest.TestCase):
             self.assertEqual(self.gate('cpu', 'share', 0.1).wait(timeout=20), 0)
         finally:
             self.settings({})
-        self.assertEqual(self.rec('share')['threads'], SHARE)
+        self.assertEqual(self.rec('share')['threads'], -(-3 * os.cpu_count() // 4))   # three quarters of the machine
 
     def test_quoted_arguments_reach_the_job(self):
         out = os.path.join(self.out, 'args.json')
@@ -1039,6 +1053,44 @@ class GateTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         with open(out) as f:
             self.assertEqual(json.load(f), [out, 'two words'])
+
+    def test_arguments_powershell_cut_are_joined(self):
+        hg = load_gate()
+        cut = ['-m:', '2', '-PappVersion=0', '.4.0', '-p:', 'Version=1.2.3', '-Dorg', '.gradle.jvmargs=-Xmx2g']
+        whole = ['-m:2', '-PappVersion=0.4.0', '-p:Version=1.2.3', '-Dorg.gradle.jvmargs=-Xmx2g']
+        self.assertEqual(hg.ps_rejoin(cut), (whole, whole))
+        for words in (whole, ['-DFLAG', r'.\src'], ['-DCMAKE_BUILD_TYPE=Release', '..'], ['--fix', '.'], ['-C', '.'],
+                      ['-P', '.x'], ['--exclude', '.git'], ['-j4', '.4'], ['C:', 'x'], ['-m:']):
+            self.assertEqual(hg.ps_rejoin(words), (words, []), words)
+        me = os.getpid()
+        up = lambda *names: {pid: (pid_up, name, 0) for pid, pid_up, name in
+                             zip((me, *range(1, 9)), (*range(1, 9), 0), ('python', *names))}
+        self.assertTrue(hg.from_powershell(up('pwsh')))
+        self.assertTrue(hg.from_powershell(up('cmd', 'powershell')))   # through heavy.cmd
+        self.assertFalse(hg.from_powershell(up('cmd', 'bash', 'pwsh')))
+        if sys.prefix == sys.base_prefix:
+            self.assertFalse(hg.from_powershell(up('python', 'pwsh')))   # a script started heavy: its words are exact
+
+    @unittest.skipUnless(WIN, 'PowerShell and heavy.cmd are Windows')
+    def test_powershell_arguments_reach_the_job_whole(self):
+        shells = [s for s in (shutil.which('pwsh'), shutil.which('powershell')) if s]
+        self.assertTrue(shells)
+        out, dump = os.path.join(self.out, 'ps.json'), os.path.join(self.out, 'dump.py')
+        with open(dump, 'w') as f:
+            f.write('import json, sys\njson.dump(sys.argv[2:], open(sys.argv[1], "w"))\n')
+        shim = os.path.join(self.out, 'heavy.cmd')
+        with open(shim, 'w', newline='') as f:
+            f.write(f'@"{sys.executable}" "{GATE}" %*\r\n@exit /b %errorlevel%\r\n')
+        typed = '-m:2 -PappVersion=0.4.0 -p:Version=1.2.3 -Dorg.gradle.workers.max=2'
+        for shell in shells:
+            for heavy in (f"& '{shim}'", f"& '{sys.executable}' '{GATE}'"):
+                line = f"{heavy} cpu -n ps -- '{sys.executable}' '{dump}' '{out}' {typed}"
+                p = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', line], env=self.env,
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                with open(out) as f:
+                    self.assertEqual(json.load(f), typed.split(), line)
+                os.remove(out)
 
     def test_abandoned_ticket_is_cleared(self):
         d = os.path.join(self.state, 'queue', 'cpu')
@@ -3156,7 +3208,7 @@ class OutputDirTests(unittest.TestCase):
     def test_an_output_folder_inside_the_project_comes_back(self):
         root = os.path.join(tempfile.gettempdir(), 'App')
         cwd = os.path.join(root, 'src')
-        pats, out = self.pool.out_patterns(['dotnet', 'publish', '-c', 'Release', '-o', r'..\dist\App-1.0-win-x64'],
+        pats, out = self.pool.out_patterns(['dotnet', 'publish', '-c', 'Release', '-o', os.path.join('..', 'dist', 'App-1.0-win-x64')],
                                            'dotnet', cwd, root)
         self.assertEqual((pats, out), (['dist/App-1.0-win-x64/**'], []))
         self.assertTrue(self.pool.matches('dist/App-1.0-win-x64/App.exe', pats))
@@ -3165,8 +3217,9 @@ class OutputDirTests(unittest.TestCase):
 
     def test_an_output_folder_outside_the_project_is_named(self):
         root = os.path.join(tempfile.gettempdir(), 'App')
-        pats, out = self.pool.out_patterns(['dotnet', 'publish', '--output', r'..\..\elsewhere'], 'dotnet', root, root)
-        self.assertEqual((pats, out), ([], [r'..\..\elsewhere']))
+        away = os.path.join('..', '..', 'elsewhere')
+        pats, out = self.pool.out_patterns(['dotnet', 'publish', '--output', away], 'dotnet', root, root)
+        self.assertEqual((pats, out), ([], [away]))
         self.assertEqual(self.pool.out_patterns(['dotnet', 'build'], 'dotnet', root, root), ([], []))
         self.assertEqual(self.pool.out_patterns(['gradlew.bat', '-o', 'x'], 'gradle', root, root), ([], []))
 
@@ -3226,6 +3279,7 @@ class AppsTests(unittest.TestCase):
         self.assertFalse(any(n.startswith('heavy') for n in names))
         self.assertEqual(self.apps.close(['no-such-app-here']), {'no-such-app-here': 'not running'})
 
+    @windows_only
     def test_the_strip_links_to_it(self):
         tray = importlib.util.module_from_spec(importlib.util.spec_from_loader(
             'tray_links', importlib.machinery.SourceFileLoader('tray_links', os.path.join(HERE, 'heavytray.pyw'))))
@@ -3240,6 +3294,7 @@ class AppsTests(unittest.TestCase):
         self.assertEqual([c[2] for c in closes], [tray.CLOSE_APP + n for n in ('Spotify', 'chrome', 'a', 'b')])
         self.assertTrue(any('Spotify' in r[0][0] and '1.2 GB' in r[0][0] for r in rows))
 
+    @windows_only
     def test_an_unreachable_worker_gets_a_connect_link(self):
         tray = importlib.util.module_from_spec(importlib.util.spec_from_loader(
             'tray_connect', importlib.machinery.SourceFileLoader('tray_connect', os.path.join(HERE, 'heavytray.pyw'))))
@@ -3377,6 +3432,7 @@ class AppsTests(unittest.TestCase):
         self.assertEqual(by['agent'], 'Codex')
         self.assertEqual(ha.label(None), '')
 
+    @windows_only
     def test_builds_are_totalled_per_agent_and_model(self):
         hg = importlib.import_module('heavygate')
         cx = {'agent': 'Codex', 'model': 'gpt-x', 'effort': 'medium', 'speed': 'priority'}
@@ -3406,6 +3462,7 @@ class AppsTests(unittest.TestCase):
         self.assertEqual(tray.agent_menu_lines(g)[0],
                          'Codex · gpt-x:  2 builds, 3m00s, 1 failed, peak 4.0 GB, 1 on other machines')
 
+    @windows_only
     def test_tray_offers_the_connection_test(self):
         tray = importlib.util.module_from_spec(importlib.util.spec_from_loader(
             'tray_test', importlib.machinery.SourceFileLoader('tray_test', os.path.join(HERE, 'heavytray.pyw'))))
@@ -3440,6 +3497,96 @@ class AppsTests(unittest.TestCase):
         self.assertEqual(out, {'hgdummyapp': 'ended'})   # no window to ask, so it was ended
         p.wait(10)
         self.assertTrue(any('ended' in x for x in said), said)
+
+
+class LaneGates(unittest.TestCase):
+    """heavyfx: the gate and rail dots, and spotting that a job started, waits, moved, passed or failed."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('heavyfx_under_test', os.path.join(HERE, 'heavyfx.py'))
+        cls.fx = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.fx)
+
+    @staticmethod
+    def job(state='running', **kw):
+        return dict({'name': 'AppDemo build', 'queued': 'q1', 'pid': 7, 'state': state, 'for_s': 60}, **kw)
+
+    @staticmethod
+    def state(job=None, trips=()):
+        return {'lanes': [{'lane': 'gpu', 'job': None, 'queue': []}, {'lane': 'cpu', 'job': job, 'queue': []}],
+                'pool': {'running': list(trips)}}
+
+    def run_log(self, **kw):
+        return [dict({'name': 'AppDemo build', 'queued': 'q1', 'lane': 'cpu', 'ran_s': 124.4, 'exit': 0}, **kw)]
+
+    def test_start_wait_pass_and_fail_are_told_apart(self):
+        fx = self.fx
+        w = fx.Watch()
+        self.assertEqual(w.step(self.state(self.job()), list, clock=0), [])   # already running at the first look
+        w = fx.Watch()
+        w.step(self.state(), list, clock=0)
+        waiting = self.job('waiting for RAM', need_mb=4000, free_mb=3000)
+        key = fx.lane_key('cpu', waiting)
+        self.assertEqual(w.step(self.state(waiting), list, clock=3), [(key, 'wait')])
+        self.assertEqual(w.step(self.state(waiting), list, clock=6), [])   # nothing moves on a plain refresh
+        self.assertEqual(w.step(self.state(self.job()), list, clock=9), [(key, 'start')])
+        self.assertEqual(w.step(self.state(), self.run_log, clock=12), [(key, 'pass')])
+        self.assertEqual(w.done[0]['job']['for_s'], 124)
+        w.step(self.state(), list, clock=13)
+        self.assertEqual(len(w.done), 1)
+        w.step(self.state(), list, clock=12 + fx.DONE_HOLD_S + 1)
+        self.assertEqual(w.done, [])
+        w.step(self.state(self.job()), list, clock=30)
+        self.assertEqual(w.step(self.state(), lambda: self.run_log(exit=1), clock=33), [(key, 'fail')])
+
+    def test_no_verdict_without_a_real_exit_code(self):
+        for rows in ([], self.run_log(exit=None), self.run_log(exit=1, warning='it failed there; run here instead'),
+                     self.run_log(queued='another run')):
+            w = self.fx.Watch()
+            w.step(self.state(self.job()), list, clock=0)
+            for i in range(self.fx.FIND_TRIES + 1):
+                self.assertEqual(w.step(self.state(), lambda: rows, clock=3 * i), [], rows)
+            self.assertEqual((w.done, w.gone), ([], {}))
+
+    def test_a_job_that_moves_to_a_worker_is_not_a_finished_one(self):
+        w = self.fx.Watch()
+        w.step(self.state(self.job('waiting for RAM', need_mb=4000, free_mb=3000)), list, clock=0)
+        trip = {'name': 'AppDemo build', 'pool': 'server1', 'pid': 9, 'queued': 'q2', 'for_s': 1, 'lane': 'cpu'}
+        key = self.fx.trip_key(trip)
+        self.assertEqual(w.step(self.state(trips=[trip]), self.run_log, clock=3), [(key, 'move')])
+        self.assertEqual(w.done, [])
+        back = [{'name': 'AppDemo build', 'queued': 'q2', 'pool': 'server1', 'lane': 'cpu', 'ran_s': 40, 'exit': 0}]
+        self.assertEqual(w.step(self.state(), lambda: back, clock=6), [(key, 'pass')])
+
+    def test_rails_show_only_what_is_known(self):
+        fx = self.fx
+        self.assertEqual(fx.fraction('run', {'for_s': 30, 'usual_s': 120}), 0.25)
+        self.assertIsNone(fx.fraction('run', {'for_s': 30}))
+        self.assertAlmostEqual(fx.fraction('wait', {'need_mb': 4000, 'free_mb': 3000}), 0.75)
+        self.assertIsNone(fx.fraction('move', {'for_s': 30}))
+        m = fx.Metrics(14)
+
+        def lit_columns(state, frac):
+            return len({x for x, y, rgb, a in fx.rail_dots(400, state, frac, m) if rgb != fx.TRACK})
+        self.assertEqual(lit_columns('run', None), 0)
+        self.assertEqual(lit_columns('pass', 1.0), 400 // m.pitch)
+        self.assertLess(lit_columns('run', 0.25), lit_columns('run', 0.75))
+        self.assertLess(len(fx.gate_dots('run', m, 'top')), len(fx.gate_dots('wait', m, 'top')))   # open vs shut
+
+    def test_moving_dots_stay_inside_their_window(self):
+        fx = self.fx
+        for line in (14, 21):
+            box = fx.Box(fx.Metrics(line), 420)
+            for kind in fx.DURATION_MS:
+                for p in (0.0, 0.3, 0.6, 0.99):
+                    dots = fx.wash_dots(kind, p, box, 0.4)
+                    self.assertTrue(all(0 <= d[0] < box.width and 0 <= d[1] < box.height for d in dots), (kind, p))
+                    px = fx.pixels(dots, box.width, box.height, box.m.dot)
+                    self.assertEqual(len(px), box.width * box.height * 4)
+                    # premultiplied: no colour is stronger than its own alpha
+                    self.assertTrue(all(max(px[i:i + 3]) <= px[i + 3] for i in range(0, len(px), 4) if px[i + 3]))
+                self.assertTrue(any(fx.wash_dots(kind, 0.4, box, 0.4)), kind)
 
 
 if __name__ == '__main__':

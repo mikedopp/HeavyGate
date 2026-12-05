@@ -236,6 +236,11 @@ gated, quick questions like `--version` or `tar -tf`, and `.sh` scripts on Windo
 hook never approves anything, the agent's own permission checks still decide, and if it fails the command runs as written.
 `HEAVYGATE=off` turns it off.
 
+PowerShell cuts some unquoted arguments in two before any program sees them: `-m:2` after a `--` arrives as `-m:` `2`,
+and `-PappVersion=0.4.0` as `-PappVersion=0` `.4.0`. When PowerShell is what started `heavy` (directly or through
+`heavy.cmd`), the command after `--` gets those two forms joined again and a line says so. Quoting the argument
+(`'-m:2'`) avoids the cut anywhere.
+
 Some agents take a rewritten command only together with an "allow" that may also approve it. For those, use
 `heavy hook --refuse`: the hook refuses the heavy command and names the lane command to run instead, the agent sends that
 as a new call, and its own sandbox and approvals decide it. The job then waits its turn rather than giving up after
@@ -662,6 +667,12 @@ both lanes are idle. It shows:
 - small CPU, GPU and RAM graphs for the last two minutes, with each one's peak marked
 
 ![The strip with both lanes busy and a queue](docs/strip-busy.png)
+
+**Lane gates.** Each job has a small gate of dots and a rail under it: how much of its usual time it has used (green),
+free RAM against what it needs (amber), red when stalled, dim blue dashes while a pool worker builds it, unlit when
+there are no past runs to compare with. When a job starts, waits, moves, passes or fails, dots move across its rows for
+about a second, and a finished job's row stays a few seconds with its result. Nothing moves on an ordinary refresh, or
+with Windows animations or transparency effects off.
 
 **Two views.** "In use only" (the default) shows just what is running, waiting or queued, each with its reason, and
 hides when all is idle. "All lanes" lists every lane, free or busy: the GPU lane, each CPU slot, each pool worker (ready
