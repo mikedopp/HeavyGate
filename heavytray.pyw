@@ -1274,6 +1274,7 @@ class Strip:
         self.win.update_idletasks()
         w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
         self.win.geometry(f'{w}x{h}+{self.anchor[0] - w}+{self.anchor[1] - h}')
+        self.win.update_idletasks()   # the new size now, not at the next idle: no frame of new rows in the old size
 
     def press(self, e):
         self.grab = (e.x_root, e.y_root, self.anchor, False)

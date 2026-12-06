@@ -1,4 +1,5 @@
-"""Make the README pictures of the strip's lane gates: still PNGs and an animated GIF of the moving dots.
+"""Make the README pictures of the strip: still PNGs (busy, short of RAM, all lanes, shutdown countdown) and animated
+GIFs of the lane gates' moving dots.
 
     python docs/make_pictures.py [OUT_DIR]      (Windows; needs Pillow for the GIF; default OUT_DIR is docs/)
 
@@ -33,6 +34,21 @@ SCENES = [   # (state, which row's job, animation, caption)
 
 def bgra_image(w, h, data):
     return Image.frombuffer('RGBA', (w, h), bytes(data), 'raw', 'BGRA', 0, 1).convert('RGB')
+
+
+def settled_bits(s):
+    """What the strip draws once it has finished repainting: right after it changes size, part of the window is not
+    painted yet, so wait for two identical, non-black grabs in a row (as Strip.capture does)."""
+    last = None
+    for _ in range(40):
+        s.win.update()
+        time.sleep(0.05)
+        s.win.update()
+        got = s.grab_bits()
+        if last == got[1:] and any(got[3][i] for i in range(0, len(got[3]), 4)):
+            break
+        last = got[1:]
+    return got
 
 
 def main(out):
@@ -77,7 +93,7 @@ def main(out):
         s.show(states[name], biggest, hist=hist)
         if name in STILLS:
             s.capture(os.path.join(out, STILLS[name]))
-        ok, w, h, data = s.grab_bits()
+        ok, w, h, data = settled_bits(s)
         base = bgra_image(w, h, data)
         size = size or (w, h)
         keys = list(s.lines)
@@ -110,6 +126,9 @@ def main(out):
         save_gif(os.path.join(out, f'gates-{kind}.gif'), frames[start:], durations[start:])
     s.show(states['all'], biggest, hist=hist)
     s.capture(os.path.join(out, 'strip-all.png'))
+    # the shutdown countdown: lanes idle, three seconds left (made up here; nothing is armed)
+    s.show(dict(states['idle'], power={'phase': 'countdown', 'secs': 3.0}), biggest, hist=hist)
+    s.capture(os.path.join(out, 'strip-shutdown.png'))
     s.hide()
     save_gif(os.path.join(out, 'gates.gif'), frames, durations)
 

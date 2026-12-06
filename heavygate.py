@@ -72,7 +72,7 @@ import heavymove  # noqa: E402
 import heavycache  # noqa: E402
 import heavyagent  # noqa: E402
 
-VERSION = '1.41.2'
+VERSION = '1.41.3'
 LANES = ('gpu', 'cpu')
 DEFAULT_HOME = os.path.join((os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')) if os.name == 'nt' else
                             (os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')), 'HeavyGate')

@@ -1,5 +1,13 @@
 # HeavyGate changelog
 
+## 1.41.3 (2026-12-06)
+
+- **Fixed: for a moment the strip showed its new rows at its old size.** 1.41.2's size was applied only at Tk's next
+  idle pass; the strip now takes its new size before it returns.
+- Docs: `docs/make_pictures.py` now also draws the shutdown countdown, and waits for the strip to finish repainting
+  before each animation's first frame. The move, pass and fail animations had been captured half painted (a grey block
+  over the right of the strip). The shutdown picture shows the current strip.
+
 ## 1.41.2 (2026-12-06)
 
 - **Fixed: a light band on the strip's left and right.** Once anything outside the tray resized the strip's window (a
