@@ -674,6 +674,16 @@ there are no past runs to compare with. When a job starts, waits, moves, passes 
 about a second, and a finished job's row stays a few seconds with its result. Nothing moves on an ordinary refresh, or
 with Windows animations or transparency effects off.
 
+![The lane gates: a job starts, waits for RAM, moves to a worker, passes, fails](docs/gates.gif)
+
+| Starts | Waits for RAM | Moves to a worker |
+|---|---|---|
+| ![Dots stream out of the opening gate](docs/gates-start.gif) | ![Dots pile up against the shut gate](docs/gates-wait.gif) | ![Dots speed off to the right](docs/gates-move.gif) |
+| **Passes** | **Fails** | |
+| ![Dots bloom back along a full green rail](docs/gates-pass.gif) | ![Dots fall off the broken red rail](docs/gates-fail.gif) | |
+
+The pictures are drawn by `python docs/make_pictures.py` from made-up jobs, with the tray's own drawing code.
+
 **Two views.** "In use only" (the default) shows just what is running, waiting or queued, each with its reason, and
 hides when all is idle. "All lanes" lists every lane, free or busy: the GPU lane, each CPU slot, each pool worker (ready
 or busy, its free RAM and lane, when it was last asked) and GitHub Actions (running, or idle with the minutes left). It

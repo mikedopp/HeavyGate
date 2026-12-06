@@ -1,5 +1,24 @@
 # HeavyGate changelog
 
+## 1.41.2 (2026-12-06)
+
+- **Fixed: a light band on the strip's left and right.** Once anything outside the tray resized the strip's window (a
+  display change, a wake from sleep), Tk stopped fitting the window to the rows: it kept that width, centred the rows
+  in it and showed Windows' light default background on both sides, which stood out most when the strip is
+  see-through. The strip now sets its size every time it places itself, and its window background is the strip's own
+  dark colour.
+- Self-test: the RAM ceiling test uses its own state folder, so a real job in this PC's lanes no longer fails it.
+
+## 1.41.1 (2026-12-06)
+
+- **Fixed: the tray could grow to 13 GB on a Windows pool worker and push it out of RAM.** Windows keeps a process's
+  parent pid after the parent exits, and a new process can be given that pid. When a job's process got the old parent
+  pid of wininit, wininit looked like part of the job, and the walk down the job's process tree went through wininit,
+  services and sshd back to the job and around again, forever. The tray asks for that tree every few seconds while a
+  job runs (to keep the job off its "close an app" list), so it held one core and up to 13 GB, and the RAM guard ended
+  three renders on the worker. The walk now skips a "child" older than its parent and visits each process once. The
+  same walk measures a job's RAM and activity, so those could have hung too.
+
 ## 1.41.0 (2026-12-03)
 
 - **Lane gates on the strip.** Each job row has a small gate of dots and a rail under it: time used against the job's

@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 WIN = os.name == 'nt'
 windows_only = unittest.skipUnless(WIN, 'the tray, its shutdown and the sign-in shortcut are Windows only')
@@ -1354,6 +1355,34 @@ class RamCeilingTests(unittest.TestCase):
         self.assertEqual(jobs[0]['pid'], 20)
         self.assertEqual(by[20]['procs'][0], ('rustc', 2600))
 
+    def test_job_tree_survives_a_reused_pid(self):
+        """2026-12-06, on a Windows pool worker: wininit's parent pid (long gone) was given to a process a job started,
+        so walking down from the job went through wininit, services and sshd back to the job, around and around. The
+        tray grew to 13 GB and the RAM guard ended three renders. The walk runs in its own process, so a loop fails
+        the test within seconds instead of filling RAM."""
+        code = r'''
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('hg', sys.argv[1])
+hg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hg)
+parents = {0: 0, 1228: 1040, 1376: 1228, 4484: 1376, 9308: 4484, 12120: 9308,   # wininit, services, sshd x2, cmd
+           500: 12120, 501: 500, 1040: 501, 1041: 1040}   # the job, its python, a conhost given pid 1040, its child
+started = {0: None, 1228: 10.0, 1376: 11.0, 4484: 12.0, 9308: 900.0, 12120: 990.0, 500: 1000.0, 501: 1001.0,
+           1040: 1002.0, 1041: 1003.0}
+print(json.dumps({'timed': sorted(hg._descendants(500, parents, started.get)),
+                  'untimed': sorted(hg._descendants(500, parents, lambda pid: None)),
+                  'zero': sorted(hg._descendants(0, {0: 0, 4: 0}, lambda pid: None))}))
+'''
+        r = subprocess.run([sys.executable, '-c', code, GATE], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout)
+        self.assertEqual(got['timed'], [501, 1040, 1041])   # wininit is older than pid 1040: not its child
+        untimed = got['untimed']   # no start times: the loop still ends, and each process is listed once
+        self.assertEqual(len(untimed), len(set(untimed)))
+        self.assertTrue({501, 1040, 1041} <= set(untimed))
+        self.assertNotIn(500, untimed)
+        self.assertEqual(got['zero'], [4])   # the idle process is its own parent
+
     def test_guard_spares_the_browser_an_agent_app_opened(self):
         """Chrome opened from a link in an agent app's window is a child of that app, but it is the user's browser
         (2026-11-16: the guard ended a 7.5 GB Chrome twice during a server build). A browser a command started stays
@@ -1373,6 +1402,10 @@ class RamCeilingTests(unittest.TestCase):
     def test_waits_rather_than_start_past_the_ceiling(self):
         hg = self.hg
         s = dict(hg.DEFAULTS, ram_ceiling_pct=85, ram_wait_min=0, reserve_mb=768, free_daemons=False, free_ollama=False)
+        # this test's own state folder: a real job in this PC's lanes reserves RAM that _admit would subtract
+        env = unittest.mock.patch.dict(os.environ, HEAVYGATE_DIR=self.state)
+        env.start()
+        self.addCleanup(env.stop)
         real = hg.mem_mb
         self.addCleanup(setattr, hg, 'mem_mb', real)
         hg.mem_mb = lambda: (3000, 16000, 0, 0)    # 2400 kept by the ceiling: 600 left, under a 2500 MB job

@@ -72,7 +72,7 @@ import heavymove  # noqa: E402
 import heavycache  # noqa: E402
 import heavyagent  # noqa: E402
 
-VERSION = '1.41.0'
+VERSION = '1.41.2'
 LANES = ('gpu', 'cpu')
 DEFAULT_HOME = os.path.join((os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')) if os.name == 'nt' else
                             (os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')), 'HeavyGate')
@@ -2029,13 +2029,49 @@ def _parents():
     return out
 
 
-def _descendants(root):
-    kids = {}
-    for pid, parent in _parents().items():
-        kids.setdefault(parent, []).append(pid)
-    out, todo = [], [root]
+def _started(pid):
+    """When a process started, in seconds since 1970, or None when Windows won't say (Windows only)."""
+    h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+        if not k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)):
+            return None
+        return (_ft(c) - 116444736000000000) / 1e7
+    finally:
+        k32.CloseHandle(h)
+
+
+def _descendants(root, parents=None, started=None):
+    """Every process under root, each once. Windows keeps a process's parent pid after the parent exits, and a new
+    process can be given that pid: the old process then looks like the new one's child. When a job's process got such
+    a pid, wininit looked like part of the job, and the walk went on down through sshd back to the job and around
+    again, growing a list until the tray held 13 GB and the machine ran out of RAM (2026-12-06). So a "child" that
+    started before its parent is not its child, and no process is visited twice. parents and started are for the
+    self-tests: {pid: parent pid} and pid -> start time or None."""
+    parents = _parents() if parents is None else parents
+    if started is None:
+        started = _started if WIN else (lambda pid: None)   # Linux hands an orphan to init: no stale parent pids
+    kids, times = {}, {}
+    for pid, parent in parents.items():
+        if pid != parent:
+            kids.setdefault(parent, []).append(pid)
+
+    def t(pid):
+        if pid not in times:
+            times[pid] = started(pid)
+        return times[pid]
+    out, seen, todo = [], {root}, [root]
     while todo:
-        for pid in kids.get(todo.pop(), []):
+        cur = todo.pop()
+        for pid in kids.get(cur, []):
+            if pid in seen:
+                continue
+            child_t, parent_t = t(pid), t(cur)
+            if child_t and parent_t and parent_t > child_t + 1:
+                continue   # cur only has the pid of its "child"'s real parent, which is gone
+            seen.add(pid)
             out.append(pid)
             todo.append(pid)
     return out
@@ -3616,14 +3652,7 @@ def _proc_table():
         return out
     names = {pid: n for pid, n, _ in processes()}
     for pid, parent in _parents().items():
-        start = None
-        h = k32.OpenProcess(0x1000, False, pid)
-        if h:
-            c, e, k, u = (wintypes.FILETIME() for _ in range(4))
-            if k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)):
-                start = (_ft(c) - 116444736000000000) / 1e7
-            k32.CloseHandle(h)
-        out[pid] = (parent, re.sub(r'\.exe$', '', names.get(pid, '?').lower()), start)
+        out[pid] = (parent, re.sub(r'\.exe$', '', names.get(pid, '?').lower()), _started(pid))
     return out
 
 

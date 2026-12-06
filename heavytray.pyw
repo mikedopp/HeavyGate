@@ -902,7 +902,7 @@ class Strip:
     full-screen app is in front on its screen."""
     def __init__(self, root, prefs, on_menu):
         self.prefs, self.on_menu = prefs, on_menu
-        self.win = tk.Toplevel(root)
+        self.win = tk.Toplevel(root, bg=STRIP['bg'])   # never Windows' light default, even for a frame
         self.win.withdraw()
         self.win.overrideredirect(True)
         self.frame = tk.Frame(self.win, bg=STRIP['border'], padx=1, pady=1)
@@ -1268,9 +1268,12 @@ class Strip:
         draw_graphs(self.canvas, hist, w)
 
     def place(self):
+        """Size the window to its rows every time, not only its position: once anything outside Tk resizes it (a
+        display change, a wake from sleep), Tk stops following the rows and the window keeps that size, with the
+        rows centred in it and the window's own background showing either side."""
         self.win.update_idletasks()
         w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
-        self.win.geometry(f'+{self.anchor[0] - w}+{self.anchor[1] - h}')
+        self.win.geometry(f'{w}x{h}+{self.anchor[0] - w}+{self.anchor[1] - h}')
 
     def press(self, e):
         self.grab = (e.x_root, e.y_root, self.anchor, False)
